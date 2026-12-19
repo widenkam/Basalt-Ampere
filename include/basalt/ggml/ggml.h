@@ -94,6 +94,8 @@ const struct ggml_type_traits_cpu* ggml_get_type_traits_cpu(enum ggml_type type)
 // Each instruction set's table, whatever this CPU has (parity tests compare them).
 const struct ggml_type_traits_cpu* ggml_get_type_traits_cpu_avx2(enum ggml_type type);
 const struct ggml_type_traits_cpu* ggml_get_type_traits_cpu_avx512(enum ggml_type type);
+// The Skylake-SP rung's table: AVX-512 F/BW/VL/DQ without VNNI/VBMI (05-solution-design.md §3).
+const struct ggml_type_traits_cpu* ggml_get_type_traits_cpu_avx512_base(enum ggml_type type);
 // The Arm64 build's table (ggml_cpu_dots_neon.c); the two above exist on x86-64 only, this one on Arm64 only.
 const struct ggml_type_traits_cpu* ggml_get_type_traits_cpu_neon(enum ggml_type type);
 
@@ -113,12 +115,18 @@ void ggml_mxfp8_q8_0_rows_avx2(int n, const void* w, size_t stride, const float*
 void ggml_mxfp8_q8_0_prep_avx512(int n, const void* y, float* out);
 void ggml_mxfp8_q8_0_rows_avx512(int n, const void* w, size_t stride, const float* const* prep, int nt,
                                  float* const* out, int r0, int r1);
+// The Skylake-SP rung's MXFP8 rows (05-solution-design.md §3): the same source, no VNNI/VBMI.
+void ggml_mxfp8_q8_0_prep_avx512_base(int n, const void* y, float* out);
+void ggml_mxfp8_q8_0_rows_avx512_base(int n, const void* w, size_t stride, const float* const* prep, int nt,
+                                      float* const* out, int r0, int r1);
 void ggml_mxfp8_q8_0_prep_neon(int n, const void* y, float* out);
 void ggml_mxfp8_q8_0_rows_neon(int n, const void* w, size_t stride, const float* const* prep, int nt, float* const* out,
                                int r0, int r1);
 void ggml_vec_dot_mxfp8_q8_0_scalar_neon(int n, float* s, const void* x, const void* y);
 void ggml_vec_dot_mxfp8_q8_0_scalar_avx2(int n, float* s, const void* x, const void* y);
 void ggml_vec_dot_mxfp8_q8_0_scalar_avx512(int n, float* s, const void* x, const void* y);
+// The Skylake-SP rung's table-lookup row (05-solution-design.md §3).
+void ggml_vec_dot_mxfp8_q8_0_scalar_avx512_base(int n, float* s, const void* x, const void* y);
 
 // NVFP4 / MXFP8 row . Q8_0 row in plain C: the reference for the SIMD vec_dot (ggml_quants.c).
 void ggml_vec_dot_nvfp4_q8_0_ref(int n, float* GGML_RESTRICT s, const void* GGML_RESTRICT x, const void* GGML_RESTRICT y);

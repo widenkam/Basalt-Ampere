@@ -336,9 +336,14 @@ void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
         return;
     }
     static const bool avx512 = cpu_avx512_ok();
+    static const bool avx512_base = !avx512 && cpu_avx512_base_ok();
     if (act_type == GGML_TYPE_Q8_K) {   // ggml's reference quantizer is scalar
         if (avx512) {
             quantize_q8_K_avx512(x, dst, n);
+            return;
+        }
+        if (avx512_base) {
+            quantize_q8_K_avx512_base(x, dst, n);
             return;
         }
         quantize_q8_K_avx2(x, dst, n);   // the engine runs on AVX2 CPUs at least
@@ -389,15 +394,21 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     // the number of drafts in a window.  A format with only an AVX-2 kernel (IQ4_XS) takes it on AVX-2 CPUs
     // only: an AVX-512 CPU keeps the ggml dot for it.
     static const bool avx512 = cpu_avx512_ok();
+    static const bool avx512_base = !avx512 && cpu_avx512_base_ok();
     static const bool avx2 = cpu_avx2_ok();
     static const bool avxvnni = cpu_avxvnni_ok();
-    static const bool cpu512 = avx512;
+    // the Skylake-SP rung counts as a 512-bit rung here: it takes the iq512 kernels' place, in their `_base` form
+    static const bool cpu512 = avx512 || avx512_base;
     // only the NVFP4 rows below take the softcapped SwiGLU: a softcapped layer of another type takes the ggml dot
     const bool soft = f.gate_softcap > 0.f || f.up_softcap > 0.f;
     if (f.up_type != f.gu_type) {   // gate and up of two types: each half on its type's row kernel
         if (f.swiglu_limit <= 0.f && f.tail == 0 && !soft && !f.gelu) {
-            if (avx512 && iq512_supported(f.gu_type) && iq512_supported(f.up_type)) {
-                gu_rows_mixed(iq512_rows, f, blob, act, nt, ff, r0, r1);
+            if (cpu512 && iq512_supported(f.gu_type) && iq512_supported(f.up_type)) {
+                if (avx512) {
+                    gu_rows_mixed(iq512_rows, f, blob, act, nt, ff, r0, r1);
+                } else {
+                    gu_rows_mixed(iq512_rows_base, f, blob, act, nt, ff, r0, r1);
+                }
                 return;
             }
             if (!cpu512 && avx2 && iq256_supported(f.gu_type) && iq256_supported(f.up_type)) {
@@ -411,8 +422,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
             return;
         }
-        if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512) &&
-            kq256_use_type(f.up_type, nt, avx2, avx512)) {
+        if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, cpu512) &&
+            kq256_use_type(f.up_type, nt, avx2, cpu512)) {
             gu_rows_kq(f, blob, act, nt, ff, r0, r1);
             return;
         }
@@ -425,6 +436,10 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             iq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
             return;
         }
+        if (avx512_base && iq512_supported(f.gu_type)) {
+            iq512_gu_rows_base(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+            return;
+        }
         if (avx2 && iq256_supported(f.gu_type)) {
             iq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
             return;
@@ -434,7 +449,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
         return;
     }
-    if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512)) {
+    if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, cpu512)) {
         gu_rows_kq(f, blob, act, nt, ff, r0, r1);
         return;
     }
@@ -452,15 +467,23 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         std::memcpy(&sg, blob + f.bytes - f.tail, 4);
         std::memcpy(&su, blob + f.bytes - f.tail + 4, 4);
     }
-    // IQ1_S on AVX-512: bitwise equal per token to the ggml dot, the SwiGLU limit included.
-    if (avx512 && !soft && !f.gelu && f.gu_type == GGML_TYPE_IQ1_S && iq1s_512_fits(n)) {
-        iq1s_512_gu_rows(blob, f.gu_row, f.up_off, n, sg, su, f.tail != 0, f.swiglu_limit, act, nt, ff, r0, r1);
+    // IQ1_S on a 512-bit rung: bitwise equal per token to the ggml dot, the SwiGLU limit included.
+    if (cpu512 && !soft && !f.gelu && f.gu_type == GGML_TYPE_IQ1_S && iq1s_512_fits(n)) {
+        if (avx512) {
+            iq1s_512_gu_rows(blob, f.gu_row, f.up_off, n, sg, su, f.tail != 0, f.swiglu_limit, act, nt, ff, r0, r1);
+        } else {
+            iq1s_512_gu_rows_base(blob, f.gu_row, f.up_off, n, sg, su, f.tail != 0, f.swiglu_limit, act, nt, ff, r0, r1);
+        }
         return;
     }
     const bool exact_gu_nt =
         nt >= 2 || f.gu_type == GGML_TYPE_IQ1_M || f.gu_type == GGML_TYPE_IQ2_XXS || f.gu_type == GGML_TYPE_IQ2_XS;
-    if (avx512 && !soft && !f.gelu && iq_exact_512_supported(f.gu_type) && exact_gu_nt && iq1s_512_fits(n)) {
-        iq_exact_512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, n, sg, su, f.tail != 0, f.swiglu_limit, act, nt, ff, r0, r1);
+    if (cpu512 && !soft && !f.gelu && iq_exact_512_supported(f.gu_type) && exact_gu_nt && iq1s_512_fits(n)) {
+        if (avx512) {
+            iq_exact_512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, n, sg, su, f.tail != 0, f.swiglu_limit, act, nt, ff, r0, r1);
+        } else {
+            iq_exact_512_gu_rows_base(f.gu_type, blob, f.gu_row, f.up_off, n, sg, su, f.tail != 0, f.swiglu_limit, act, nt, ff, r0, r1);
+        }
         return;
     }
     // NVFP4 on AVX-512: the multi-token kernel, bitwise equal per token to the ggml dot it replaces (the layer's SwiGLU
@@ -494,8 +517,11 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         return;
     }
     static const bool avx512 = cpu_avx512_ok();
+    static const bool avx512_base = !avx512 && cpu_avx512_base_ok();
     static const bool avx2 = cpu_avx2_ok();
     static const bool avxvnni = cpu_avxvnni_ok();
+    // the Skylake-SP rung counts as a 512-bit rung here, as in native_gu_rows above
+    static const bool cpu512 = avx512 || avx512_base;
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles once per block instead of once per token;
     // the ggml dot is single-token.
     if (avx2 && f.d_type == 20 && iq4nl256_fits((int) f.n_ff)) {   // the same rule as the gate/up rows
@@ -508,7 +534,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     }
     const int n = (int) f.n_ff;
     // Multi-token K-quant, Q5_0, Q5_1, and Q8_0 rows amortize weight loads and bit-unpacking across tokens.
-    if (f.tail == 0 && kq256_use_type(f.d_type, nt, avx2, avx512)) {
+    if (f.tail == 0 && kq256_use_type(f.d_type, nt, avx2, cpu512)) {
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
@@ -535,15 +561,23 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         mxfp4_256_down_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
-    if (avx512 && f.d_type == GGML_TYPE_IQ1_S && !f.tail && iq1s_512_fits(n)) {
-        iq1s_512_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+    if (cpu512 && f.d_type == GGML_TYPE_IQ1_S && !f.tail && iq1s_512_fits(n)) {
+        if (avx512) {
+            iq1s_512_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        } else {
+            iq1s_512_rows_base(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        }
         return;
     }
     // IQ1_M wins at nt == 1 (IQ1_S already took iq1s_512_rows above); the IQ2/IQ3 multi-token kernels only pay off
     // once weight decode is amortized across two or more tokens.
-    if (avx512 && !f.tail && iq_exact_512_supported(f.d_type) && (f.d_type == GGML_TYPE_IQ1_M || nt >= 2) &&
+    if (cpu512 && !f.tail && iq_exact_512_supported(f.d_type) && (f.d_type == GGML_TYPE_IQ1_M || nt >= 2) &&
         iq1s_512_fits(n)) {
-        iq_exact_512_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        if (avx512) {
+            iq_exact_512_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        } else {
+            iq_exact_512_rows_base(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        }
         return;
     }
     if (!avx512 && cpu_avx2_ok() && !f.tail && nt >= 2 && iq256_supported(f.d_type) && n > 0 && n % 256 == 0) {

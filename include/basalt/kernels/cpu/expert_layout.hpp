@@ -70,6 +70,11 @@ struct ExpertLayout {
 /// Whether this CPU (and its OS) runs the AVX-512 kernels (F, BW, VL, VNNI, VBMI, and BMI2).  Probed in a
 /// file compiled without AVX-512, so asking is safe everywhere.
 bool cpu_avx512_ok();
+/// Whether this CPU (and its OS) runs the AVX-512 base rung: F, BW, VL, DQ, F16C, FMA and BMI2 - the Skylake-SP
+/// generation - with no claim about VNNI or VBMI, which may still be present.  The base rung's i-quant kernels
+/// replace vpdpwssd/vpdpbusd/vpermb with madd/shuffle sequences that are bit for bit the same arithmetic inside
+/// the i-quant value ranges (05-solution-design.md §3.2).
+bool cpu_avx512_base_ok();
 /// Whether this CPU (and its OS) runs the AVX2 kernels (AVX, AVX2, FMA, F16C): the floor of every expert kernel
 /// (q2_avx2.cpp, iq_avx2.cpp, and the ggml dot products).
 bool cpu_avx2_ok();

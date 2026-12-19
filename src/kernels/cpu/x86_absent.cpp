@@ -32,6 +32,9 @@ bool iq512_supported(int) noexcept { return false; }
 bool iq256_supported(int) noexcept { return false; }
 bool iq_exact_512_supported(int) noexcept { return false; }
 bool iq1s_512_fits(int) noexcept { return false; }
+bool iq512_supported_base(int) noexcept { return false; }
+bool iq_exact_512_supported_base(int) noexcept { return false; }
+bool iq1s_512_fits_base(int) noexcept { return false; }
 bool iq1_256_supported(int) noexcept { return false; }
 bool iq1_256_fits(int) noexcept { return false; }
 bool iq4nl256_fits(int) noexcept { return false; }
@@ -66,6 +69,29 @@ void iq_exact_512_gu_rows(int, const uint8_t*, size_t, size_t, int, float, float
 }
 void iq_exact_512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("iq_exact_512_rows");
+}
+
+// ---- the Skylake-SP rung's kernels: never reached here either (cpu_avx512_base_ok reads CPUID, which answers no) ----
+void quantize_q8_K_avx512_base(const float*, void*, int64_t) { absent("quantize_q8_K_avx512_base"); }
+void iq512_gu_rows_base(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("iq512_gu_rows_base");
+}
+void iq512_rows_base(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("iq512_rows_base");
+}
+void iq1s_512_gu_rows_base(const uint8_t*, size_t, size_t, int, float, float, bool, float, const void* const*, int,
+                           float* const*, int, int) {
+    absent("iq1s_512_gu_rows_base");
+}
+void iq1s_512_rows_base(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("iq1s_512_rows_base");
+}
+void iq_exact_512_gu_rows_base(int, const uint8_t*, size_t, size_t, int, float, float, bool, float,
+                               const void* const*, int, float* const*, int, int) {
+    absent("iq_exact_512_gu_rows_base");
+}
+void iq_exact_512_rows_base(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("iq_exact_512_rows_base");
 }
 void iq4nl256_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("iq4nl256_down_rows");
