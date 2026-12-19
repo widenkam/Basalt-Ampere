@@ -264,6 +264,18 @@ if(BUILD_TESTING)
   target_include_directories(prefill_auto_cap_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(prefill_auto_cap_test PRIVATE warnings)
   basalt_cpu_test(NAME prefill_auto_cap_test COMMAND prefill_auto_cap_test)
+  # WP-3: shipped-profile lookup for the Qwen4-A3B pack. options.cpp normally lives inside the GPU-carrying
+  # model_qwen4exp library, so the two tested functions are compiled host-only here instead (model_file and
+  # model are CUDA-free). The test checks data/profiles relative to the source root.
+  add_executable(qwen4exp_shipped_profiles_test
+    tests/models/qwen4exp/shipped_profiles_test.cpp
+    src/models/qwen4exp/cli/options.cpp
+    src/program/cli/help.cpp)
+  target_include_directories(qwen4exp_shipped_profiles_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_shipped_profiles_test PRIVATE model_file model platform warnings)
+  basalt_cpu_test(NAME qwen4exp_shipped_profiles_test COMMAND qwen4exp_shipped_profiles_test
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_executable(qwen4exp_slot_read_test tests/models/qwen4exp/serve/slot_read_test.cpp)
   target_include_directories(qwen4exp_slot_read_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_slot_read_test PRIVATE warnings)
