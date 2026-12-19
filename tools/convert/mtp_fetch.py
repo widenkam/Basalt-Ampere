@@ -25,12 +25,13 @@ import urllib.request
 
 # fixed checkpoint commit so every install reads the same tensors; --revision overrides it, and resolve_repo falls
 # back to the current files with a message when the commit is gone
+DEFAULT_REPO_ID = "Qwen/Qwen3.8-Flash-Next"
 PINNED_REVISION = "de4b8e4d43b917e7706784d8bb445c9af86a3540"
 REVISION = PINNED_REVISION
 # HF_ENDPOINT may name a mirror; the SHA256 checks still apply
 HF_ENDPOINT = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/") or "https://huggingface.co"
-REPO = HF_ENDPOINT + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % REVISION
-PINNED = HF_ENDPOINT + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % PINNED_REVISION   # the revision SHA256 covers
+REPO = "%s/%s/resolve/%s/" % (HF_ENDPOINT, DEFAULT_REPO_ID, REVISION)
+PINNED = "%s/%s/resolve/%s/" % (HF_ENDPOINT, DEFAULT_REPO_ID, PINNED_REVISION)   # the revision SHA256 covers
 DTYPE_BYTES = {"BF16": 2, "F16": 2, "F32": 4, "F8_E4M3": 1, "I64": 8, "I32": 4}
 BAD = 3                                             # `verify`'s exit code: a tensor is missing or corrupt
 
@@ -169,8 +170,14 @@ def shard_header(shard):
 
 
 def inventory(out):
-    index = json.loads(get(REPO + "model.safetensors.index.json"))["weight_map"]
-    mtp = {k: v for k, v in index.items() if k.startswith("mtp.")}
+    try:
+        index = json.loads(get(REPO + "model.safetensors.index.json"))["weight_map"]
+        mtp = {k: v for k, v in index.items() if k.startswith("mtp.")}
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+        _, header = shard_header("model.safetensors")
+        mtp = {k: "model.safetensors" for k in header if k.startswith("mtp.") and k != "__metadata__"}
     rows, total = [], 0
     for shard in sorted(set(mtp.values())):
         base, header = shard_header(shard)
@@ -295,18 +302,34 @@ def verify(out):
     return bad
 
 
-def main():
+def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["inventory", "fetch", "verify"])
     ap.add_argument("--out", required=True)
     ap.add_argument("--only")
+    ap.add_argument("--repo", default=DEFAULT_REPO_ID,
+                    help="Hugging Face repository id (default: %s; e.g. Qwen/Qwen4-35B-A3B)" % DEFAULT_REPO_ID)
     ap.add_argument("--revision", help="read this revision of the checkpoint instead of the pinned one (e.g. main); "
                                        "its tensors are not hash-checked")
-    a = ap.parse_args()
-    if a.revision:
-        global REVISION, REPO
-        REVISION = a.revision
-        REPO = REPO.replace("/resolve/%s/" % PINNED_REVISION, "/resolve/%s/" % a.revision)
+    return ap
+
+
+def configure_repo(repo_id=DEFAULT_REPO_ID, revision=None):
+    global REVISION, REPO
+    repo_id = (repo_id or DEFAULT_REPO_ID).strip().strip("/")
+    if revision:
+        REVISION = revision
+    elif repo_id != DEFAULT_REPO_ID:
+        REVISION = "main"
+    else:
+        REVISION = PINNED_REVISION
+    REPO = "%s/%s/resolve/%s/" % (HF_ENDPOINT, repo_id, REVISION)
+    return REPO
+
+
+def main():
+    a = build_parser().parse_args()
+    configure_repo(a.repo, a.revision)
     if a.cmd == "verify":                           # offline
         bad = verify(a.out)
         for name in bad:
