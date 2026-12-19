@@ -1,5 +1,8 @@
-// Picks the build of the extracted ggml dot products for this CPU: AVX-512, its Skylake-SP base rung, or AVX2 on
-// x86-64 (ggml_cpu_dots.c), NEON with the dot product on Arm64 (ggml_cpu_dots_neon.c).
+// Picks the build of the extracted ggml dot products for this CPU: AVX-512 or AVX2 on x86-64 (ggml_cpu_dots.c),
+// NEON with the dot product on Arm64 (ggml_cpu_dots_neon.c).  The Skylake-SP base rung has NO build here on
+// purpose: these are float dot products whose bit-exactness contract is the AVX2 build (the row kernels a
+// non-VNNI CPU runs); a base-flag build reassociates the accumulation and breaks it (NVFP4/MXFP8 rows).  The
+// base rung covers the i-quant rows only (iq_avx512_base.cpp, dispatched in native_expert.cpp).
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -12,10 +15,8 @@ const ggml_type_traits_cpu* ggml_get_type_traits_cpu(ggml_type type) {
         return neon ? ggml_get_type_traits_cpu_neon(type) : nullptr;
     } else {
         static const bool avx512 = cpu::cpu_avx512_ok();
-        static const bool avx512_base = !avx512 && cpu::cpu_avx512_base_ok();
         static const bool avx2 = cpu::cpu_avx2_ok();
         if (avx512) return ggml_get_type_traits_cpu_avx512(type);
-        if (avx512_base) return ggml_get_type_traits_cpu_avx512_base(type);
         if (avx2) return ggml_get_type_traits_cpu_avx2(type);
         return nullptr;
     }
@@ -26,9 +27,7 @@ void ggml_mxfp8_q8_0_prep(int n, const void* y, float* out) {
         ggml_mxfp8_q8_0_prep_neon(n, y, out);
     } else {
         static const bool avx512 = basalt::kernels::cpu::cpu_avx512_ok();
-        static const bool avx512_base = !avx512 && basalt::kernels::cpu::cpu_avx512_base_ok();
         if (avx512) ggml_mxfp8_q8_0_prep_avx512(n, y, out);
-        else if (avx512_base) ggml_mxfp8_q8_0_prep_avx512_base(n, y, out);
         else ggml_mxfp8_q8_0_prep_avx2(n, y, out);
     }
 }
@@ -39,9 +38,7 @@ void ggml_mxfp8_q8_0_rows(int n, const void* w, size_t stride, const float* cons
         ggml_mxfp8_q8_0_rows_neon(n, w, stride, prep, nt, out, r0, r1);
     } else {
         static const bool avx512 = basalt::kernels::cpu::cpu_avx512_ok();
-        static const bool avx512_base = !avx512 && basalt::kernels::cpu::cpu_avx512_base_ok();
         if (avx512) ggml_mxfp8_q8_0_rows_avx512(n, w, stride, prep, nt, out, r0, r1);
-        else if (avx512_base) ggml_mxfp8_q8_0_rows_avx512_base(n, w, stride, prep, nt, out, r0, r1);
         else ggml_mxfp8_q8_0_rows_avx2(n, w, stride, prep, nt, out, r0, r1);
     }
 }

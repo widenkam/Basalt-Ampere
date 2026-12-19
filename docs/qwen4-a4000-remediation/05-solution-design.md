@@ -65,9 +65,8 @@ def request_timings(
   - **GCC/Clang:** `set(_isa_avx512_base_flags "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mf16c;-mfma;-mbmi2")` (keine `-mavx512vnni`, keine `-mavx512vbmi`).
   - **MSVC:** `set(_isa_avx512_base_flags "/arch:AVX512;-D__F16C__=1")` (keine `-D__AVX512VNNI__=1`, keine `-D__AVX512VBMI__=1`).
 - **Dedizierte Übersetzungseinheiten für Skylake-SP (`x86_64`):**
-  1. `ggml_dots_avx512_base` in `foreach(_isa avx2 avx512_base avx512)` (`CMakeLists.txt:2556`) aus `src/kernels/cpu/ggml/ggml_cpu_dots.c` mit `_isa_avx512_base_flags`; C-Prototypen `ggml_get_type_traits_cpu_avx512_base`, `ggml_mxfp8_q8_0_prep_avx512_base`, `ggml_mxfp8_q8_0_rows_avx512_base` in `include/basalt/ggml/ggml.h`.
-  2. `src/kernels/cpu/iq_avx512_base.cpp` (übersetzt `iq_avx512.cpp` unter `#define BASALT_IQ512_EXPORT(name) name##_base` mit `_isa_avx512_base_flags`).
-- **Arm64-Buildschutz (`cmake/arm64.cmake:34-35`):** Erweiterung des Drop-Regex auf `(_avx[0-9]*(_vnni|_dpbusd|_base)?\\.cpp$|...)` und Aufnahme von `ggml_dots_avx512_base` in `EXCLUDE_FROM_ALL`, ergänzt um `_base`-Stubs in `src/kernels/cpu/x86_absent.cpp`.
+  1. `src/kernels/cpu/iq_avx512_base.cpp` (übersetzt `iq_avx512.cpp` unter `#define BASALT_IQ512_EXPORT(name) name##_base` mit `_isa_avx512_base_flags`). Ein eigener `ggml_dots_avx512_base`-Build wurde bewusst **weggelassen** — Begründung und Beleg im Erratum §3.4.
+- **Arm64-Buildschutz (`cmake/arm64.cmake:34-35`):** Erweiterung des Drop-Regex auf `(_avx[0-9]*(_vnni|_dpbusd|_base)?\\.cpp$|...)`, ergänzt um `_base`-Stubs in `src/kernels/cpu/x86_absent.cpp`.
 - Die bestehenden VNNI+VBMI-Objekte (`iq_avx512.cpp`, `ggml_dots_avx512`, `nvfp4_avx512.cpp`, `mxfp4_avx512.cpp`, `expert.cpp` Q2_0) bleiben mit `_isa_avx512_flags` hinter `cpu_avx512_ok()` vollständig erhalten.
 
 ### 3.2 Intrinsics-Anpassungen in `src/kernels/cpu/iq_avx512.cpp`
@@ -83,10 +82,47 @@ def request_timings(
   - Neu: `cpu_avx512_base_ok()` prüft `OS-ZMM (`XCR0[7:5] == 0b111 && XCR0[2:1] == 0b11`) && F && BW && VL && DQ && BMI2 && F16C && FMA`.
 - Dispatch-Kaskade in `native_expert.cpp` und `ggml_cpu_dispatch.cpp`:
   - `if (cpu_avx512_ok())` → VNNI/VBMI (`iq512_*`, `quantize_q8_K_avx512`, `ggml_dots_avx512`, sowie exklusiv `nvfp4_512_*` und `mxfp4_512_*`);
-  - `else if (cpu_avx512_base_ok())` → Skylake-512-Bit-ZMM (`iq512_*_base`, `iq1s_512_*_base`, `iq_exact_512_*_base`, `quantize_q8_K_avx512_base`, `ggml_dots_avx512_base`; `kq256_use_type` erhält `cpu512 = avx512 || avx512_base`);
+  - `else if (cpu_avx512_base_ok())` → Skylake-512-Bit-ZMM (`iq512_*_base`, `iq1s_512_*_base`, `iq_exact_512_*_base`, `quantize_q8_K_avx512_base`; `kq256_use_type` erhält `cpu512 = avx512 || avx512_base`);
   - `else if (avx_vnni / avx2)` → AVX2-Pfade → `scalar`.
 - `tools/check_isa_isolation.py`:
-  - Erlaubt EVEX in `iq_avx512_base` und `ggml_dots_avx512_base` (außerhalb statischer Initialisierer), **verbietet** in `*_avx512_base`-Objekten jedoch explizit VNNI-/VBMI-/VBMI2-/GFNI-Mnemonics (`vpdpbusd`, `vpdpbusds`, `vpdpwssd`, `vpdpwssds`, `vpermb`, `vpermi2b`, `vpermt2b`, `vpmultishiftqb`).
+  - Erlaubt EVEX in `iq_avx512_base` (außerhalb statischer Initialisierer), **verbietet** in `*_avx512_base`-Objekten jedoch explizit VNNI-/VBMI-/VBMI2-/GFNI-Mnemonics (`vpdpbusd`, `vpdpbusds`, `vpdpwssd`, `vpdpwssds`, `vpermb`, `vpermi2b`, `vpermt2b`, `vpmultishiftqb`).
+
+### 3.4 Erratum (2026-12-19): `ggml_dots_avx512_base` entfällt — Bit-Exaktheits-Vertrag der ggml-Dot-Produkte
+
+Der ursprüngliche Entwurf (§3.1, §3.3) sah einen `ggml_dots_avx512_base`-Build vor
+(`ggml_get_type_traits_cpu_avx512_base`, `ggml_mxfp8_q8_0_prep/rows_avx512_base`), der auf
+Nicht-VNNI-CPUs die Traits-Tabelle und die MXFP8-Zeilen übernimmt. Die Verifikation auf pythia
+(Xeon Gold 6130, Skylake-SP: F/BW/VL/DQ ohne VNNI/VBMI, CT 201, CUDA 13.3, `sm_86`) hat gezeigt,
+dass dieser Build den Bit-Exaktheits-Vertrag bricht:
+
+- **Symptom:** `nvfp4_cpu_rows_test` („the card's formula bit for bit: FAIL") und
+  `iq1s_parity --cpu` („NVFP4 … ggml-identical NO") auf WP-2-HEAD — beide Tests bestehen
+  bitidentisch auf der Baseline `a9e0d93` (gleiche Maschine, gleiches Build-Setup).
+- **Ursache:** Die Referenz in `tests/kernels/cpu/nvfp4_cpu_rows_test.cpp:268` holt den Dot über
+  `ggml_get_type_traits_cpu(...)->vec_dot` — den Runtime-Dispatcher. Auf Base-CPUs lieferte er
+  daraufhin die Base-kompilierte Tabelle. NVFP4/MXFP8-Dot-Produkte sind Float-Akkumulationen:
+  eine Base-Flag-Kompilierung (512-Bit-Auto-Vektorisierung ohne VNNI) reassociiert die Summation
+  gegenüber dem AVX2-Build, mit dem die tatsächlich laufenden Zeilen-Kernels (`nvfp4_256_gu_rows`,
+  `mxfp8_*_avx2`) bitweise gleich sind. `memcmp` schlägt daher fehl, obwohl beide Seiten für sich
+  korrekt sind. Q8_0/Q5_0-K-Quant-Dots sind Integer-Akkumulationen (exakt, ordnungsunabhängig) —
+  ihre Tests bestehen beide Varianten, was die Ursache eingrenzt.
+- **Fix:** Der ggml-Dispatch (`src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp`) kennt die Base-Stufe
+  nicht mehr: `ggml_get_type_traits_cpu`, `ggml_mxfp8_q8_0_prep` und `ggml_mxfp8_q8_0_rows`
+  wählen auf Nicht-VNNI-CPUs den AVX2-Build — derselbe Bit-Vertrag wie die Baseline. Die
+  Base-Stufe deckt weiterhin ausschließlich die i-quant-Zeilen (`iq_avx512_base.cpp`,
+  `iq512_*_base` in `native_expert.cpp`) und `quantize_q8_K_avx512_base` (explizite Intrinsics,
+  keine Float-Reduktion — `max` ist exakt); der Parity-Test
+  `iq_avx512_skylake_parity_test` vergleicht diese direkt gegen das skalarreferenz-Modell.
+- **Beleg nach dem Fix:** `iq1s_parity --cpu` und `nvfp4_cpu_rows_test` bitidentisch grün auf
+  pythia (CT 201); `ctest -L cpu` 136/138 — die zwei roten (`model_layering`, `pdl_order`) sind
+  Vorbestand und auf der Baseline identisch rot; `check_isa_isolation.py --selftest` und
+  Build-Scan ohne Verstöße.
+- **Nebenbefund (dokumentiert, nicht geändert):** `kq256_use_type` erhält weiterhin
+  `cpu512 = avx512 || avx512_base` (§3.3). Auf Base-CPUs bedeutet das für `Q5_0`/`Q8_0`
+  (`return !avx512`, `native_expert.cpp:90`) den Wechsel vom `gu_rows_kq`-Fastpfad in den
+  generischen Pfad — bit-exakt gegen die Kartenformel verifiziert (Q8_0-Test grün),
+  Performance-Neutralität für Nicht-VNNI-CPUs aber nicht gemessen. `Q2_K`–`Q6_K`
+  (`kq256_kquant`) sind unberührt (`return true`), `Q5_1` nur bei `nt < 3`.
 
 ---
 

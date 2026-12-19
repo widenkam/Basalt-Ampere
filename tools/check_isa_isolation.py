@@ -6,7 +6,7 @@ static initializers of every object (they run before main). So the check fails o
 instruction (EVEX prefix) in either of those. A function that tests MSVC's `__isa_available` before
 its vector loop is already guarded by the compiler and passes.
 
-The Skylake-SP rung's objects (iq_avx512_base.o, ggml_dots_avx512_base.o) get one rule more: EVEX is
+The Skylake-SP rung's objects (iq_avx512_base.o) get one rule more: EVEX is
 allowed there, but the VNNI/VBMI instructions the base rung must not use would mean the compiler
 picked them anyway - the base flags never ask for them (05-solution-design.md §3.3).
 
@@ -25,7 +25,7 @@ import sys
 AVX512_OBJECTS = ("iq_avx512", "nvfp4_avx512", "mxfp4_avx512", "exl3_avx512", "stq_pair_avx512", "ggml_dots_avx512", "gemm_cpu_avx512", "src/kernels/cpu/expert.cpp")
 # The Skylake-SP rung's objects: EVEX is fine there, but the VNNI/VBMI instructions below must not appear in them
 # - the base flags never ask for those, so one would mean the compiler picked them anyway (05-solution-design.md §3.3).
-AVX512_BASE_OBJECTS = ("iq_avx512_base", "ggml_dots_avx512_base")
+AVX512_BASE_OBJECTS = ("iq_avx512_base",)
 # Multi-config MSVC generators place src/kernels/cpu/expert.cpp at kernels_cpu.dir/<Config>/expert.obj.
 MSVC_EXPERT_OBJ = re.compile(r"(?:^|/)kernels_cpu\.dir/(?:[^/]+/)?expert\.obj$")
 # EVEX-encoded instructions start with byte 0x62 in 64-bit mode, whatever registers they name.
@@ -65,7 +65,7 @@ def selftest():
     check(is_dedicated_avx512(p("build/kernels_cpu.dir/iq_avx512_base.o")), "iq_avx512_base is a dedicated object")
     check(not is_dedicated_avx512(p("build/kernels_cpu.dir/native_expert.o")), "native_expert is not dedicated")
     check(is_avx512_base(p("build/kernels_cpu.dir/iq_avx512_base.o")), "iq_avx512_base is a base object")
-    check(is_avx512_base(p("build/kernels_cpu.dir/ggml_dots_avx512_base.o")), "ggml_dots_avx512_base is a base object")
+    check(not is_avx512_base(p("build/kernels_cpu.dir/ggml_dots_avx512.o")), "the ggml dots builds have no base rung")
     check(not is_avx512_base(p("build/kernels_cpu.dir/iq_avx512.o")), "the VNNI rung's object is not a base object")
     check(not is_avx512_base(p("build/kernels_cpu.dir/native_expert.o")), "dispatch code is not a base object")
     # the forbidden mnemonics
