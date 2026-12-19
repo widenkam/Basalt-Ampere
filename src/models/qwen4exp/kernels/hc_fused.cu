@@ -2216,7 +2216,11 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
         std::memcpy(L.tm, maps, sizeof L.tm);
     }
 #endif
-    const bool use_i8 = d.major >= 9 && a.i8_down != nullptr;
+    const bool use_i8 = d.major >= 9 && a.i8_down != nullptr && a.i8_up != nullptr;
+    if (!use_i8) {
+        L.a.i8_down = nullptr;
+        L.a.i8_up = nullptr;
+    }
     L.nu = a.xq != nullptr && a.w_router == nullptr ? CN_MIN_NU : 0;   // whole q8_1 blocks
     launch_pdl(kKernels[use_i8 ? 1 : 0][g_dbg != nullptr ? 1 : 0][a.T - 1], dim3((unsigned) L.nb), dim3(THREADS), (size_t) SMEM,
                (cudaStream_t) stream, L);
@@ -2323,7 +2327,8 @@ void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
         return;
     }
 #if BASALT_CUDA_CC >= 90
-    if (LR == THREADS && a.i8_down != nullptr && a.i8_up != nullptr && a.w_router == nullptr && a.pub_ctr == nullptr) {
+    if (dev_info().major >= 9 && LR == THREADS && a.i8_down != nullptr && a.i8_up != nullptr && a.w_router == nullptr &&
+        a.pub_ctr == nullptr) {
         hc_fused_read_wide(a, stream);
         return;
     }

@@ -1260,10 +1260,15 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
     // the blocks' tokens (the anchor, then the mask token) and positions, one upload
     int32_t* ht = h_meta_ + (size_t) 4 * B * out0;
     int32_t* hp = ht + RB;
+    int64_t sess_from[kernels::kWindowSegsMax] = {};
+    {
+        std::lock_guard<std::mutex> guard(from_mu_);
+        for (int i = 0; i < count; ++i) sess_from[i] = from_[(size_t) sess[i]];
+    }
     bool pos_ok = true;
     for (int i = 0; i < count; ++i) {
         if (pos[i] < 0 || pos[i] + B > INT_MAX) pos_ok = false;
-        if (from_[(size_t) sess[i]] > 0 && pos[i] - c_.window < from_[(size_t) sess[i]]) pos_ok = false;
+        if (sess_from[i] > 0 && pos[i] - c_.window < sess_from[i]) pos_ok = false;
         for (int t = 0; t < B; ++t) {
             ht[i * B + t] = t == 0 ? anchor[i] : c_.mask_id;
             int32_t* p3 = hp + (size_t) (i * B + t) * 3;
