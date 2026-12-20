@@ -558,6 +558,17 @@ class Mtp:
         for n in MTP_EXPERTS:
             if n not in self.manifest:
                 raise ConvertError(f"{mf}: tensor {n} is missing")
+        gu_shape = self.manifest[MTP_EXPERTS[0]].get("shape")
+        dn_shape = self.manifest[MTP_EXPERTS[1]].get("shape")
+        if gu_shape is None and dn_shape is None:
+            self.mtp_ne, self.mtp_h, self.mtp_ff = MTP_NE, MTP_H, MTP_FF
+        else:
+            if (not isinstance(gu_shape, list) or not isinstance(dn_shape, list) or len(gu_shape) != 3 or len(dn_shape) != 3
+                    or gu_shape[0] <= 0 or dn_shape[1] <= 0 or dn_shape[2] <= 0
+                    or gu_shape != [dn_shape[0], 2 * dn_shape[2], dn_shape[1]]
+                    or dn_shape[1] % 64 != 0 or dn_shape[2] % 64 != 0):
+                raise ConvertError(f"unexpected drafter expert shapes {gu_shape} {dn_shape}")
+            self.mtp_ne, self.mtp_h, self.mtp_ff = int(dn_shape[0]), int(dn_shape[1]), int(dn_shape[2])
         self.dense_lines: list[str] = []
         self.dense_bytes = 0
 
@@ -616,15 +627,15 @@ class Mtp:
 
     @property
     def expert_bytes(self) -> int:
-        return MTP_NE * 3 * (MTP_H * MTP_FF * 18 // 64)
+        return self.mtp_ne * 3 * (self.mtp_h * self.mtp_ff * 18 // 64)
 
     def expert_chunks(self, pool=None, depth: int = 16):
-        """512 blobs, one per expert; each expert is quantized to Q2_0 on its own, so the memory stays small."""
+        """One blob per expert; each expert is quantized to Q2_0 on its own, so the memory stays small."""
         gu_t, dn_t = (self.manifest[n] for n in MTP_EXPERTS)
-        if gu_t["shape"] != [MTP_NE, 2 * MTP_FF, MTP_H] or dn_t["shape"] != [MTP_NE, MTP_H, MTP_FF]:
-            raise ConvertError(f"unexpected drafter expert shapes {gu_t['shape']} {dn_t['shape']}")
+        if gu_t.get("shape") != [self.mtp_ne, 2 * self.mtp_ff, self.mtp_h] or dn_t.get("shape") != [self.mtp_ne, self.mtp_h, self.mtp_ff]:
+            raise ConvertError(f"unexpected drafter expert shapes {gu_t.get('shape')} {dn_t.get('shape')}")
         gu_path, dn_path = str(self.src / gu_t["file"]), str(self.src / dn_t["file"])
-        jobs = ((gu_path, dn_path, MTP_H, MTP_FF, e) for e in range(MTP_NE))
+        jobs = ((gu_path, dn_path, self.mtp_h, self.mtp_ff, e) for e in range(self.mtp_ne))
         if pool is not None:
             yield from bounded_imap(pool, _mtp_expert_job, jobs, depth)
             return
@@ -633,11 +644,23 @@ class Mtp:
 
 
 def draft_vocab_bytes(path, n_vocab: int | None = None) -> bytes:
-    """A draft vocabulary file: int32 token ids, none outside the vocabulary."""
+    """A draft vocabulary file: binary int32 token ids or commented whitespace-separated ASCII integer ids."""
     data = pathlib.Path(path).read_bytes()
-    if len(data) % 4:
-        raise ConvertError(f"{path}: not a list of int32 ids ({len(data)} bytes)")
-    ids = np.frombuffer(data, dtype="<i4")
+    ids = None
+    if data and b"\x00" not in data:
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            text = None
+        if text is not None:
+            tokens = [tok for line in text.splitlines() if not line.lstrip().startswith("#") for tok in line.split()]
+            if tokens and all(tok.lstrip("-").isdigit() and tok != "-" for tok in tokens):
+                ids = np.array([int(tok) for tok in tokens], dtype="<i4")
+                data = ids.tobytes()
+    if ids is None:
+        if len(data) % 4:
+            raise ConvertError(f"{path}: not a list of int32 ids ({len(data)} bytes)")
+        ids = np.frombuffer(data, dtype="<i4")
     if ids.size == 0 or (ids < 0).any() or (n_vocab is not None and (ids >= n_vocab).any()):
         raise ConvertError(f"{path}: an id lies outside the vocabulary" if ids.size else f"{path}: empty")
     return data

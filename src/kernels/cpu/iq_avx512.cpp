@@ -27,6 +27,13 @@
 #include <cstring>
 #include <limits>
 
+// The Skylake-SP rung compiles this file a second time (iq_avx512_base.cpp) with BASALT_IQ512_EXPORT appending
+// `_base` to every exported name, so the VNNI/VBMI rung and the base rung live side by side in one library and
+// native_expert.cpp picks one per CPU (05-solution-design.md §3.1).
+#ifndef BASALT_IQ512_EXPORT
+#define BASALT_IQ512_EXPORT(name) name
+#endif
+
 namespace basalt::kernels::cpu {
 namespace {
 
@@ -169,15 +176,8 @@ inline float hsum8(__m256 x) {
     return _mm_cvtss_f32(r);
 }
 
-inline __m512i scales4_u8(int s0, int s1, int s2, int s3) {
-    const __m512i idx = _mm512_set_epi32(
-        0x03030303, 0x03030303, 0x03030303, 0x03030303,
-        0x02020202, 0x02020202, 0x02020202, 0x02020202,
-        0x01010101, 0x01010101, 0x01010101, 0x01010101,
-        0x00000000, 0x00000000, 0x00000000, 0x00000000);
-    const uint32_t packed = (uint32_t) s0 | ((uint32_t) s1 << 8) | ((uint32_t) s2 << 16) | ((uint32_t) s3 << 24);
-    return _mm512_permutexvar_epi8(idx, _mm512_set1_epi32((int) packed));
-}
+// scales4_u8, dpwssd_compat and dpbusd_compat live in iq_avx512.hpp: the Skylake-SP rung and the parity test
+// compile the same sequences from there (05-solution-design.md §3.2).
 
 template <int NT>
 inline void iq1s_row_dot(const uint8_t* row, int nb, const block_q8_K* const* y, float* res) {
@@ -219,7 +219,7 @@ inline void iq1s_row_dot(const uint8_t* row, int nb, const block_q8_K* const* y,
                                                        _mm256_set1_epi16((short) s1), 1);
                 const __m512i yv = _mm512_loadu_si512((const void*) (y[0][i].qs + 64 * j));
                 const __m512i ys = _mm512_mask_sub_epi8(yv, gm, zero, yv);
-                acc[0] = _mm512_dpwssd_epi32(acc[0], _mm512_maddubs_epi16(ga, ys), lsj);
+                acc[0] = dpwssd_compat(acc[0], _mm512_maddubs_epi16(ga, ys), lsj);
             } else {
                 const __mmask64 nz = _mm512_test_epi8_mask(g, g);
                 // |g| in {0, 1} and s0/s1 in {1..15}, so |g| * ls fits in uint8 (0..15) -> exact vpdpbusd
@@ -229,7 +229,7 @@ inline void iq1s_row_dot(const uint8_t* row, int nb, const block_q8_K* const* y,
                 for (int t = 0; t < NT; ++t) {
                     const __m512i yv = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j));
                     const __m512i ys = _mm512_mask_sub_epi8(yv, gm, zero, yv);
-                    acc[t] = _mm512_dpbusd_epi32(acc[t], ga_ls, ys);
+                    acc[t] = dpbusd_compat(acc[t], ga_ls, ys);
                 }
             }
         }
@@ -269,7 +269,7 @@ inline void row_dot_exact(const uint8_t* row, int nb, const block_q8_K* const* y
             for (int t = 0; t < NT; ++t) {
                 const __m512i yv = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j));
                 const __m512i ys = _mm512_mask_sub_epi8(yv, m, zero, yv);
-                acc[t] = _mm512_dpwssd_epi32(acc[t], _mm512_maddubs_epi16(g, ys), sc);
+                acc[t] = dpwssd_compat(acc[t], _mm512_maddubs_epi16(g, ys), sc);
             }
         }
         const float dw = h2f(u16(blk));
@@ -314,8 +314,8 @@ inline void iq1m_row_dot(const uint8_t* row, int nb, const block_q8_K* const* y,
             const __m512i ga_ls = _mm512_maskz_mov_epi8(nz, ls8);
             for (int t = 0; t < NT; ++t) {
                 const __m512i yv = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j));
-                acc1[t] = _mm512_dpbusd_epi32(acc1[t], ga_ls, _mm512_mask_sub_epi8(yv, gm, zero, yv));
-                acc2[t] = _mm512_dpbusd_epi32(acc2[t], ls8, _mm512_mask_sub_epi8(yv, ds, zero, yv));
+                acc1[t] = dpbusd_compat(acc1[t], ga_ls, _mm512_mask_sub_epi8(yv, gm, zero, yv));
+                acc2[t] = dpbusd_compat(acc2[t], ls8, _mm512_mask_sub_epi8(yv, ds, zero, yv));
             }
         }
         const float dw = h2f(scale.u16);
@@ -465,7 +465,7 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
             for (int t = 0; t < NT; ++t) {
                 const __m512i yv = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j));
                 const __m512i ys = _mm512_mask_sub_epi8(yv, m, zero, yv);
-                acci[t] = _mm512_dpwssd_epi32(acci[t], _mm512_maddubs_epi16(g, ys), sc);
+                acci[t] = dpwssd_compat(acci[t], _mm512_maddubs_epi16(g, ys), sc);
             }
         }
         const float dx = h2f(u16(blk)) * Fmt<TY>::K;
@@ -536,7 +536,7 @@ void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* 
 
 }  // namespace
 
-void quantize_q8_K_avx512(const float* x, void* dst, int64_t k) {
+void BASALT_IQ512_EXPORT(quantize_q8_K_avx512)(const float* x, void* dst, int64_t k) {
     block_q8_K* y = (block_q8_K*) dst;
     const int64_t nb = k / QK_K;
     const __m512i top = _mm512_set1_epi32(127);
@@ -582,12 +582,12 @@ void quantize_q8_K_avx512(const float* x, void* dst, int64_t k) {
     }
 }
 
-bool iq512_supported(int type) noexcept {
+bool BASALT_IQ512_EXPORT(iq512_supported)(int type) noexcept {
     return type == 16 || type == 17 || type == 18 || type == 21 || type == 22;
 }
 
-void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
-                   float* const* ff, int r0, int r1) {
+void BASALT_IQ512_EXPORT(iq512_gu_rows)(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
+                                        const void* const* act, int nt, float* const* ff, int r0, int r1) {
     switch (type) {
         case 16: gu_rows_nt<16>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 17: gu_rows_nt<17>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
@@ -598,8 +598,8 @@ void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
     }
 }
 
-void iq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
-                int r0, int r1) {
+void BASALT_IQ512_EXPORT(iq512_rows)(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                                     float* const* out, int r0, int r1) {
     switch (type) {
         case 16: dot_rows_nt<16>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 17: dot_rows_nt<17>(nt, w, row_bytes, n, act, out, r0, r1); break;
@@ -610,29 +610,31 @@ void iq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
     }
 }
 
-bool iq1s_512_fits(int n) noexcept { return n > 0 && n % QK_K == 0; }
+bool BASALT_IQ512_EXPORT(iq1s_512_fits)(int n) noexcept { return n > 0 && n % QK_K == 0; }
 
-void iq1s_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su, bool scaled,
-                      float limit, const void* const* act, int nt, float* const* ff, int r0, int r1) {
+void BASALT_IQ512_EXPORT(iq1s_512_gu_rows)(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su,
+                                           bool scaled, float limit, const void* const* act, int nt, float* const* ff,
+                                           int r0, int r1) {
     exact_gu_rows_nt(19, blob, gu_row, up_off, n, sg, su, scaled, limit, act, nt, ff, r0, r1);
 }
 
-void iq1s_512_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
-                   int r0, int r1) {
+void BASALT_IQ512_EXPORT(iq1s_512_rows)(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                                        float* const* out, int r0, int r1) {
     exact_rows_nt(19, w, row_bytes, n, act, nt, out, r0, r1);
 }
 
-bool iq_exact_512_supported(int type) noexcept {
+bool BASALT_IQ512_EXPORT(iq_exact_512_supported)(int type) noexcept {
     return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 29;
 }
 
-void iq_exact_512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su,
-                          bool scaled, float limit, const void* const* act, int nt, float* const* ff, int r0, int r1) {
+void BASALT_IQ512_EXPORT(iq_exact_512_gu_rows)(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
+                                               float sg, float su, bool scaled, float limit, const void* const* act,
+                                               int nt, float* const* ff, int r0, int r1) {
     exact_gu_rows_nt(type, blob, gu_row, up_off, n, sg, su, scaled, limit, act, nt, ff, r0, r1);
 }
 
-void iq_exact_512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
-                       float* const* out, int r0, int r1) {
+void BASALT_IQ512_EXPORT(iq_exact_512_rows)(int type, const uint8_t* w, size_t row_bytes, int n,
+                                            const void* const* act, int nt, float* const* out, int r0, int r1) {
     exact_rows_nt(type, w, row_bytes, n, act, nt, out, r0, r1);
 }
 

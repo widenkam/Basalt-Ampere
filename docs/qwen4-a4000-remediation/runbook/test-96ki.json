@@ -1,0 +1,15 @@
+{
+  "version": 2,
+  "server": {"host": "127.0.0.1", "port": 8099, "allowed-host": "*"},
+  "engine": {"ple-io": "ram", "drafter": "dflash2", "vram-reserve-mib": 700},
+  "models": [{
+    "model": "/opt/qwen4-iq3xxs.basalt",
+    "alias": "local",
+    "gpu": "0",
+    "max-context": 131072,
+    "kv": "int8",
+    "max-running": 1,
+    "reasoning-budget-tokens": 2048,
+    "answer-room": 1024
+  }]
+}

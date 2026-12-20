@@ -1,5 +1,8 @@
 // Picks the build of the extracted ggml dot products for this CPU: AVX-512 or AVX2 on x86-64 (ggml_cpu_dots.c),
-// NEON with the dot product on Arm64 (ggml_cpu_dots_neon.c).
+// NEON with the dot product on Arm64 (ggml_cpu_dots_neon.c).  The Skylake-SP base rung has NO build here on
+// purpose: these are float dot products whose bit-exactness contract is the AVX2 build (the row kernels a
+// non-VNNI CPU runs); a base-flag build reassociates the accumulation and breaks it (NVFP4/MXFP8 rows).  The
+// base rung covers the i-quant rows only (iq_avx512_base.cpp, dispatched in native_expert.cpp).
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/platform/compiler.hpp"

@@ -137,12 +137,19 @@ endfunction()
 # alone because -mavx2 and -mavx512* do not enable BMI2 either, so that branch is out on both platforms.
 if(MSVC)
   set(_isa_avx512_flags "/arch:AVX512;-D__F16C__=1;-D__AVX512VNNI__=1;-D__AVX512VBMI__=1")
+  # The Skylake-SP rung: the same run without the VNNI and VBMI defines, so the sources take their madd/shuffle
+  # paths (05-solution-design.md §3); /arch:AVX512 still turns on F/BW/VL/DQ and accepts all the intrinsics.
+  set(_isa_avx512_base_flags "/arch:AVX512;-D__F16C__=1")
   set(_isa_avx2_flags "/arch:AVX2;-D__F16C__=1")
   set(_isa_avxvnni_flags "/arch:AVX2;-D__F16C__=1")
   set(_isa_avxvnniint8_flags "/arch:AVX2;-D__F16C__=1")
   set(_isa_avx1_flags "/arch:AVX")
 else()
   set(_isa_avx512_flags "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
+  # The Skylake-SP rung (F/BW/VL/DQ + F16C + FMA + BMI2), without VNNI and VBMI: iq_avx512_base.cpp, the base
+  # build of the ggml dot products and the parity test are compiled with this, and their objects must stay free
+  # of VNNI/VBMI instructions (tools/check_isa_isolation.py).
+  set(_isa_avx512_base_flags "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mf16c;-mfma;-mbmi2")
   set(_isa_avx2_flags "-mavx2;-mfma;-mf16c")
   set(_isa_avxvnni_flags "-mavx2;-mfma;-mf16c;-mavxvnni;-mbmi2")
   # -mno-avx512f keeps the file below EVEX under a global -march=native: there vpdpbssd lands on ymm16+, which
@@ -252,6 +259,23 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_verify_table_puts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_verify_table_puts_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_verify_table_puts_test COMMAND qwen4exp_verify_table_puts_test)
+  # WP-4: single-GPU auto chunk ceiling and the cooperative BYIELD grid (header-only, host only)
+  add_executable(prefill_auto_cap_test tests/models/qwen4exp/prefill_auto_cap_test.cpp)
+  target_include_directories(prefill_auto_cap_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(prefill_auto_cap_test PRIVATE warnings)
+  basalt_cpu_test(NAME prefill_auto_cap_test COMMAND prefill_auto_cap_test)
+  # WP-3: shipped-profile lookup for the Qwen4-A3B pack. options.cpp normally lives inside the GPU-carrying
+  # model_qwen4exp library, so the two tested functions are compiled host-only here instead (model_file and
+  # model are CUDA-free). The test checks data/profiles relative to the source root.
+  add_executable(qwen4exp_shipped_profiles_test
+    tests/models/qwen4exp/shipped_profiles_test.cpp
+    src/models/qwen4exp/cli/options.cpp
+    src/program/cli/help.cpp)
+  target_include_directories(qwen4exp_shipped_profiles_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_shipped_profiles_test PRIVATE model_file model platform warnings)
+  basalt_cpu_test(NAME qwen4exp_shipped_profiles_test COMMAND qwen4exp_shipped_profiles_test
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_executable(qwen4exp_slot_read_test tests/models/qwen4exp/serve/slot_read_test.cpp)
   target_include_directories(qwen4exp_slot_read_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_slot_read_test PRIVATE warnings)
@@ -2566,6 +2590,7 @@ endforeach()
 # part of kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
 # one-pass static linking has no cycle to resolve)
 target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
+                                         src/kernels/cpu/iq_avx512_base.cpp
                                          src/kernels/cpu/nvfp4_avx512.cpp
                                          src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/nvfp4_avx2_vnni.cpp
                                          src/kernels/cpu/nvfp4_avx2_dpbusd.cpp
@@ -2579,7 +2604,8 @@ target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels
                                          src/kernels/cpu/exl3_avx512.cpp
                                          src/kernels/cpu/stq_pair_cpu.cpp src/kernels/cpu/stq_pair_avx2.cpp
                                          src/kernels/cpu/stq_pair_avx2_vnni.cpp src/kernels/cpu/stq_pair_avx512.cpp
-                                         $<TARGET_OBJECTS:ggml_dots_avx2> $<TARGET_OBJECTS:ggml_dots_avx512>)
+                                         $<TARGET_OBJECTS:ggml_dots_avx2>
+                                         $<TARGET_OBJECTS:ggml_dots_avx512>)
 # the i-quant rows also use BMI2 (pdep/pext for the sign masks; cpu_avx512_ok requires it). MSVC compiles the
 # intrinsics without a switch.
 if(MSVC)
@@ -2587,6 +2613,9 @@ if(MSVC)
 else()
   set_source_files_properties(src/kernels/cpu/iq_avx512.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx512_flags};-mbmi2")
 endif()
+# the same rows for the Skylake-SP rung (F/BW/VL/DQ + F16C + FMA + BMI2, no VNNI, no VBMI), called only behind
+# cpu_avx512_base_ok(); the base flags already carry the BMI2 the sign masks need, MSVC needs no switch either
+set_source_files_properties(src/kernels/cpu/iq_avx512_base.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx512_base_flags}")
 set_source_files_properties(src/kernels/cpu/nvfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
                             "${_isa_avx512_flags}")
 set_source_files_properties(src/kernels/cpu/mxfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
@@ -3084,6 +3113,16 @@ if(BUILD_TESTING)
   target_link_libraries(iq_avx512_test PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME iq_avx512_test COMMAND iq_avx512_test)
   set_property(TEST iq_avx512_test APPEND PROPERTY LABELS avx512)
+  # the Skylake-SP rung's replacements for vpdpwssd/vpdpbusd/vpermb against their instruction semantics
+  # (05-solution-design.md §3.2); the x86 build compiles the test with the base rung's flags, the Arm64 build
+  # runs its portable half
+  add_executable(iq_avx512_skylake_parity_test tests/kernels/cpu/iq_avx512_skylake_parity_test.cpp)
+  target_link_libraries(iq_avx512_skylake_parity_test PRIVATE kernels_cpu platform)
+  if(NOT BASALT_ARM64)
+    set_source_files_properties(tests/kernels/cpu/iq_avx512_skylake_parity_test.cpp PROPERTIES
+                                COMPILE_OPTIONS "${_isa_avx512_base_flags}")
+  endif()
+  basalt_cpu_test(NAME iq_avx512_skylake_parity_test COMMAND iq_avx512_skylake_parity_test)
 
   # DirectFile has a Linux backend and a Windows backend, and this test covers those two; macOS is not a platform
   # the engine builds for.

@@ -48,6 +48,29 @@ bool cpu_avx512_ok() {
     return ok;
 }
 
+bool cpu_avx512_base_ok() {
+    static const bool ok = [] {
+        if (cpu_isa_cap() < 3) return false;
+        unsigned r[4] = {0, 0, 0, 0};
+        auto cpuid = [&](unsigned leaf, unsigned sub) { platform::cpuid(leaf, sub, r); };
+        cpuid(0, 0);
+        if (r[0] < 7) return false;
+        cpuid(1, 0);
+        if (!((r[2] >> 27) & 1u)) return false;             // OSXSAVE
+        // FMA (12) and F16C (29): the base rung's kernels use both
+        if (!((r[2] >> 12) & 1u) || !((r[2] >> 29) & 1u)) return false;
+        const unsigned long long xcr0 = platform::xgetbv0();
+        if ((xcr0 & 0xE6) != 0xE6) return false;          // the OS saves the AVX-512 state
+        cpuid(7, 0);
+        const unsigned ebx = r[1];
+        // F (31), BW (30), VL (16), DQ (17) and BMI2 (8) - the i-quant rows' sign masks.  VNNI and VBMI may
+        // still be present: this only answers whether the base rung's instructions are there.
+        return ((ebx >> 31) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 16) & 1u) && ((ebx >> 17) & 1u) &&
+               ((ebx >> 8) & 1u);
+    }();
+    return ok;
+}
+
 bool cpu_avx2_ok() {
     static const bool ok = [] {
         if (cpu_isa_cap() < 2) return false;

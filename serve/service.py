@@ -116,11 +116,21 @@ class Service:
         value = "loading" if self.loading else "loaded" if self.loaded() else "unloaded"
         n_ctx = (self.engine.max_context or getattr(self.engine, "known_ctx", 0)
                  or getattr(self.engine, "configured_ctx", 0))
+        einfo = getattr(self.engine, "info", None)
+        einfo = einfo if isinstance(einfo, dict) else {}
+        meta: dict[str, object] = {"n_ctx": n_ctx}
+        if self.pack_name:
+            meta["pack_name"] = self.pack_name
+        arch = self.arch or einfo.get("arch")
+        if arch:
+            meta["arch"] = arch
+        if einfo.get("quant"):
+            meta["quant"] = einfo["quant"]
         row = {"id": self.model, "object": "model", "created": int(self.started_at), "owned_by": "basalt",
                "source": "preset",
                "status": {"value": value},
                "asleep": getattr(self.engine, "asleep", False) is True,
-               "meta": {"n_ctx": n_ctx},
+               "meta": meta,
                "architecture": {"input_modalities": ["text", "image"] + (["video"] if self.video_on() else [])
                                 if self.vision is not None else ["text"],
                                 "output_modalities": ["text"]},
@@ -215,8 +225,10 @@ class Service:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False, grammar: bool = GRAMMAR_DEFAULT, grammar_engine: bool = True,
                  dialect: Dialect | None = None, video_max_tokens: int = VIDEO_MAX_TOKENS,
-                 more_samplers: bool = False, gbnf_grammar: bool = False):
+                 more_samplers: bool = False, gbnf_grammar: bool = False,
+                 pack_name: str | None = None, arch: str | None = None):
         self.engine, self.model, self.vision = engine, model_name, vision
+        self.pack_name, self.arch = pack_name, arch
         # the tokenizer and the chat template may be `Lazy`: built by the first request that needs one (a start with
         # many models builds none), and so are the control texts read from the tokenizer
         self._tok, self._template, self._literals, self._marks = tokenizer, template, None, None
@@ -1816,6 +1828,29 @@ class Service:
         rate = collections.deque(maxlen=RATE_SAMPLES) if par else self.rate
         wait_key = object()                             # this request's entry in self.waiting
         arrived = getattr(self.request_ctx, "arrived", None) or time.time()
+        t_arrive_m = time.perf_counter()
+        t_start_m: float | None = None
+        t_first_tok_m: float | None = None
+        t_last_think_m: float | None = None
+        t_first_vis_m: float | None = None
+        t_last_vis_m: float | None = None
+        vis_gaps_ms: list[float] = []
+        hist_entry: dict | None = None
+        settled_last: dict | None = None
+        settled_seen, settled_windows, settled_window_tokens = 0, 0, 0
+
+        def note_vis_events(events) -> None:
+            nonlocal t_first_vis_m, t_last_vis_m, t_last_think_m
+            for ev in events:
+                if (ev.kind == "content" and bool(ev.text)) or ev.kind in ("tool_start", "tool_args", "tool_call"):
+                    now_m = time.perf_counter()
+                    if t_first_vis_m is None:
+                        t_first_vis_m = now_m
+                    elif t_last_vis_m is not None:
+                        vis_gaps_ms.append(max(0.0, (now_m - t_last_vis_m) * 1000.0))
+                    t_last_vis_m = now_m
+                elif ev.kind == "reasoning" and bool(ev.text):
+                    t_last_think_m = time.perf_counter()
         with self.status_lock:
             self.status["queued"] += 1
             if not par:
@@ -1904,6 +1939,7 @@ class Service:
                         raise
                     with self.status_lock:
                         started = time.time()
+                        t_start_m = time.perf_counter()
                         st.update(prompt_tokens=len(ids), max_tokens=max_new, started=started)
                         if par and self.live_reqs and list(self.live_reqs.values())[-1][0] is st:
                             self.status.update(prompt_tokens=len(ids), max_tokens=max_new, started=started)
@@ -2018,6 +2054,8 @@ class Service:
                                     yield "ping", None
                                     continue
                                 n += 1
+                                if t_first_tok_m is None:
+                                    t_first_tok_m = time.perf_counter()
                                 if t in self.stop_ids:
                                     if (parser.state == "reasoning" and not closed_early and not parser.buf
                                             and not detok.pending()):
@@ -2060,6 +2098,7 @@ class Service:
                                     for item in lp_channels.token(lp, state0, parser.state, evs):
                                         yield "logprobs", item
                                 self._note(n, evs, st, rate)
+                                note_vis_events(evs)
                                 if st.get("reused") is None:    # the prefix reuse, once the engine reports it
                                     run_last = getattr(self.engine, "last", None)
                                     if isinstance(run_last, dict) and run_last is not engine_last0 \
@@ -2295,6 +2334,7 @@ class Service:
                                 for item in lp_channels.token(None, state0, parser.state, evs):
                                     yield "logprobs", item
                             self._note(n, evs, st, rate)
+                            note_vis_events(evs)
                             for ev in evs:
                                 yield "event", ev
                         # After a forced close the answer block is open, but the model can still write the thinking
@@ -2385,22 +2425,46 @@ class Service:
                             )
                             windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
                             dl = window_tokens / windows if windows else None
-                            self.history.append({
+                            t_done_m = time.perf_counter()
+                            q_ms = max(0.0, ((t_start_m or t_done_m) - t_arrive_m) * 1000.0)
+                            ttft_m = max(0.0, (t_first_tok_m - t_arrive_m) * 1000.0) if t_first_tok_m is not None else None
+                            ttfc_m = max(0.0, (t_first_vis_m - t_arrive_m) * 1000.0) if t_first_vis_m is not None else None
+                            missing_vis = t_first_vis_m is None
+                            r_end_m = t_first_vis_m or t_last_think_m or t_done_m
+                            r_ms = (max(0.0, (r_end_m - t_first_tok_m) * 1000.0)
+                                    if thinking_n > 0 and t_first_tok_m is not None else 0.0)
+                            c_n = max(0, n - thinking_n) if not missing_vis else 0
+                            c_ms = max(0.0, (t_done_m - t_first_vis_m) * 1000.0) if t_first_vis_m is not None else None
+                            gp50, gmax = _gap_stats(vis_gaps_ms)
+                            hist_entry = {
                                 "id": f"r_{account.requests_done:04d}", "path": path, "slot": self._slot_of(st),
                                 "time": started, "duration_s": round(now_done - started, 1), "finish": finish,
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
+                                "reasoning_tokens": thinking_n,
                                 "prompt_ms": last.get("prompt_ms"),
+                                "queue_ms": round(q_ms, 1),
                                 "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
                                 if n and last.get("generated") and last.get("decode_ms") else None,
                                 "hit_rate": hit_rate, "pcie_share": pcie_share, "ssd_share": ssd_share,
                                 "drafts_offered": last.get("drafts_offered"),
                                 "drafts_accepted": last.get("drafts_accepted"),
                                 "ttft_s": round(ttft, 2) if ttft is not None else None,
-                                "draft_len": round(dl, 2) if dl is not None else None})
+                                "ttfc_s": round(ttfc_m / 1000.0, 2) if ttfc_m is not None else None,
+                                "content_missing": missing_vis,
+                                "gap_max_ms": gmax,
+                                "draft_len": round(dl, 2) if dl is not None else None}
+                            self.history.append(hist_entry)
                             self._note_best(self.history[-1])
                             fresh = getattr(self.engine, "last", None)
                             if fresh is not None and fresh is not before:      # a DONE line arrived for this request
-                                timings = request_timings(seen, n, last, windows=windows, window_tokens=window_tokens)
+                                settled_last = last
+                                settled_seen, settled_windows, settled_window_tokens = seen, windows, window_tokens
+                                timings = request_timings(
+                                    seen, n, last, windows=windows, window_tokens=window_tokens,
+                                    queue_ms=q_ms, ttft_ms=ttft_m, ttfc_ms=ttfc_m, content_missing=missing_vis,
+                                    reasoning_n=thinking_n, reasoning_ms=r_ms, content_n=c_n, content_ms=c_ms,
+                                    gap_p50_ms=gp50, gap_max_ms=gmax,
+                                )
                                 self.last_timings = dict(timings, at=int(time.time())) if timings else None
                             self.last_request_at = time.time()
                             now = time.time()
@@ -2435,10 +2499,31 @@ class Service:
                 lp_channels.pending.clear()             # the stop string's tokens: not in the answer
             for item in lp_channels.finish(last_evs):
                 yield "logprobs", item
+        note_vis_events(last_evs)
         for ev in last_evs:
             yield "event", ev
         if stops is not None and stops.hit is None and stops.held:
-            yield "event", Event("content", stops.flush())     # the held tail was not a stop string
+            flushed_ev = Event("content", stops.flush())
+            note_vis_events([flushed_ev])
+            yield "event", flushed_ev                        # the held tail was not a stop string
+        if t_first_vis_m is not None and (hist_entry is not None and hist_entry.get("content_missing")):
+            t_done_m = time.perf_counter()
+            ttfc_m = max(0.0, (t_first_vis_m - t_arrive_m) * 1000.0)
+            gp50, gmax = _gap_stats(vis_gaps_ms)
+            hist_entry.update(ttfc_s=round(ttfc_m / 1000.0, 2), content_missing=False, gap_max_ms=gmax)
+            if settled_last is not None:
+                q_ms = max(0.0, ((t_start_m or t_done_m) - t_arrive_m) * 1000.0)
+                ttft_m = max(0.0, (t_first_tok_m - t_arrive_m) * 1000.0) if t_first_tok_m is not None else None
+                r_ms = (max(0.0, (t_first_vis_m - t_first_tok_m) * 1000.0)
+                        if thinking_n > 0 and t_first_tok_m is not None else 0.0)
+                c_ms = max(0.0, (t_done_m - t_first_vis_m) * 1000.0)
+                timings = request_timings(
+                    settled_seen, n, settled_last, windows=settled_windows, window_tokens=settled_window_tokens,
+                    queue_ms=q_ms, ttft_ms=ttft_m, ttfc_ms=ttfc_m, content_missing=False,
+                    reasoning_n=thinking_n, reasoning_ms=r_ms, content_n=max(0, n - thinking_n), content_ms=c_ms,
+                    gap_p50_ms=gp50, gap_max_ms=gmax,
+                )
+                self.last_timings = dict(timings, at=int(time.time())) if timings else None
         # prompt_tokens: the engine's count, now known; a text prompt's length before the engine reads it is an estimate
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n, "prompt_tokens": len(ids)}
@@ -2463,6 +2548,15 @@ class Service:
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
         timings, before, reused0, prompt_ms0 = None, None, None, None
+        t_arrive_m = time.perf_counter()
+        t_start_m: float | None = None
+        t_first_tok_m: float | None = None
+        t_first_vis_m: float | None = None
+        t_last_vis_m: float | None = None
+        vis_gaps_ms: list[float] = []
+        hist_entry: dict | None = None
+        settled_last: dict | None = None
+        settled_seen, settled_windows, settled_window_tokens = 0, 0, 0
         engine_last0 = getattr(self.engine, "last", None)
         counted_last = engine_last0
         path = getattr(self.request_ctx, "path", None) or "/v1/completions"
@@ -2519,6 +2613,7 @@ class Service:
                     with (self.fifo if par else contextlib.nullcontext()):
                         self.ensure_loaded()
                     with self.status_lock:
+                        t_start_m = time.perf_counter()
                         st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
                                   started=time.time(), first_token=None, tool=None, tail="", max_tokens=max_new,
                                   slot=None, reused=None, thread=threading.get_ident(), api="completions",
@@ -2558,6 +2653,8 @@ class Service:
                                     finish = "stop"
                                     break
                                 n += 1
+                                if t_first_tok_m is None:
+                                    t_first_tok_m = time.perf_counter()
                                 seg.append(t)
                                 piece = detok.push(t)
                                 if stops is not None:
@@ -2565,6 +2662,12 @@ class Service:
                                     if stops.hit is not None:
                                         piece = piece or ""
                                 if piece:
+                                    now_m = time.perf_counter()
+                                    if t_first_vis_m is None:
+                                        t_first_vis_m = now_m
+                                    elif t_last_vis_m is not None:
+                                        vis_gaps_ms.append(max(0.0, (now_m - t_last_vis_m) * 1000.0))
+                                    t_last_vis_m = now_m
                                     self._note_text(n, piece, st, rate, par)
                                     yield "piece", piece
                                     last_out = time.monotonic()
@@ -2657,22 +2760,42 @@ class Service:
                             ttft = ft - st["started"] if ft and st.get("started") else None
                             windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
                             dl = window_tokens / windows if windows else None
-                            self.history.append({
+                            t_done_m = time.perf_counter()
+                            q_ms = max(0.0, ((t_start_m or t_done_m) - t_arrive_m) * 1000.0)
+                            ttft_m = max(0.0, (t_first_tok_m - t_arrive_m) * 1000.0) if t_first_tok_m is not None else None
+                            ttfc_m = max(0.0, (t_first_vis_m - t_arrive_m) * 1000.0) if t_first_vis_m is not None else None
+                            missing_vis = t_first_vis_m is None
+                            c_ms = max(0.0, (t_done_m - t_first_vis_m) * 1000.0) if t_first_vis_m is not None else None
+                            gp50, gmax = _gap_stats(vis_gaps_ms)
+                            hist_entry = {
                                 "id": f"r_{account.requests_done:04d}", "path": path, "slot": self._slot_of(st),
                                 "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
+                                "reasoning_tokens": 0,
                                 "prompt_ms": last.get("prompt_ms"),
+                                "queue_ms": round(q_ms, 1),
                                 "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
                                 if n and last.get("generated") and last.get("decode_ms") else None,
                                 "hit_rate": hit_rate, "pcie_share": pcie_share, "ssd_share": ssd_share,
                                 "drafts_offered": last.get("drafts_offered"),
                                 "drafts_accepted": last.get("drafts_accepted"),
                                 "ttft_s": round(ttft, 2) if ttft is not None else None,
-                                "draft_len": round(dl, 2) if dl is not None else None})
+                                "ttfc_s": round(ttfc_m / 1000.0, 2) if ttfc_m is not None else None,
+                                "content_missing": missing_vis,
+                                "gap_max_ms": gmax,
+                                "draft_len": round(dl, 2) if dl is not None else None}
+                            self.history.append(hist_entry)
                             self._note_best(self.history[-1])
                             fresh = getattr(self.engine, "last", None)
                             if fresh is not None and fresh is not before:
-                                timings = request_timings(seen, n, last, windows=windows, window_tokens=window_tokens)
+                                settled_last = last
+                                settled_seen, settled_windows, settled_window_tokens = seen, windows, window_tokens
+                                timings = request_timings(
+                                    seen, n, last, windows=windows, window_tokens=window_tokens,
+                                    queue_ms=q_ms, ttft_ms=ttft_m, ttfc_ms=ttfc_m, content_missing=missing_vis,
+                                    reasoning_n=0, reasoning_ms=0.0, content_n=n if not missing_vis else 0,
+                                    content_ms=c_ms, gap_p50_ms=gp50, gap_max_ms=gmax,
+                                )
                                 self.last_timings = dict(timings, at=int(time.time())) if timings else None
                             self.last_request_at = time.time()
                             now = time.time()
@@ -2692,7 +2815,30 @@ class Service:
             if emb:
                 Path(emb).unlink(missing_ok=True)
         if stops is not None and stops.hit is None and stops.held:
-            yield "piece", stops.flush()                # the held tail was not a stop string
+            flushed = stops.flush()
+            if flushed:
+                now_m = time.perf_counter()
+                if t_first_vis_m is None:
+                    t_first_vis_m = now_m
+                elif t_last_vis_m is not None:
+                    vis_gaps_ms.append(max(0.0, (now_m - t_last_vis_m) * 1000.0))
+                t_last_vis_m = now_m
+                if hist_entry is not None and hist_entry.get("content_missing"):
+                    ttfc_m = max(0.0, (t_first_vis_m - t_arrive_m) * 1000.0)
+                    gp50, gmax = _gap_stats(vis_gaps_ms)
+                    hist_entry.update(ttfc_s=round(ttfc_m / 1000.0, 2), content_missing=False, gap_max_ms=gmax)
+                    if settled_last is not None:
+                        q_ms = max(0.0, ((t_start_m or now_m) - t_arrive_m) * 1000.0)
+                        ttft_m = max(0.0, (t_first_tok_m - t_arrive_m) * 1000.0) if t_first_tok_m is not None else None
+                        timings = request_timings(
+                            settled_seen, n, settled_last, windows=settled_windows,
+                            window_tokens=settled_window_tokens,
+                            queue_ms=q_ms, ttft_ms=ttft_m, ttfc_ms=ttfc_m, content_missing=False,
+                            reasoning_n=0, reasoning_ms=0.0, content_n=n, content_ms=0.0,
+                            gap_p50_ms=gp50, gap_max_ms=gmax,
+                        )
+                        self.last_timings = dict(timings, at=int(time.time())) if timings else None
+            yield "piece", flushed                          # the held tail was not a stop string
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "prompt_tokens": len(ids)}
         if stops is not None and stops.hit is not None:
@@ -2767,23 +2913,62 @@ def done_line(slot: int | None, prompt_total: int, generated: int, finish: str, 
     return f"[server] {slot_tag(slot)} done  " + "  ".join(groups)
 
 
-def request_timings(prompt_tokens: int, generated: int, last: dict, *, windows: int = 0, window_tokens: int = 0) -> dict | None:
-    """A request's `timings` in llama.cpp's names from the engine's DONE figures; None without an engine clock."""
+def _gap_stats(gaps_ms: list[float]) -> tuple[float | None, float | None]:
+    """Median and maximum inter-chunk gap in milliseconds, or (None, None) when fewer than two visible chunks arrived."""
+    if not gaps_ms:
+        return None, None
+    s = sorted(gaps_ms)
+    mid = len(s) // 2
+    p50 = s[mid] if len(s) % 2 == 1 else 0.5 * (s[mid - 1] + s[mid])
+    return round(p50, 1), round(s[-1], 1)
+
+
+def request_timings(prompt_tokens: int, generated: int, last: dict, *, windows: int = 0, window_tokens: int = 0,
+                    queue_ms: float | None = None, ttft_ms: float | None = None,
+                    ttfc_ms: float | None = None, content_missing: bool | None = None,
+                    reasoning_n: int | None = None, reasoning_ms: float | None = None,
+                    content_n: int | None = None, content_ms: float | None = None,
+                    gap_p50_ms: float | None = None, gap_max_ms: float | None = None) -> dict | None:
+    """A request's `timings` in llama.cpp's names from the engine's DONE figures, plus optional monotonic Four-Clocks
+    fields when supplied by Service; None without an engine clock."""
     if last.get("prompt_ms") is None:
         return None
     cache_n = int(last.get("reused") or 0)
     prompt_n, prompt_ms, decode_ms = max(0, prompt_tokens - cache_n), float(last["prompt_ms"]), float(last.get("decode_ms") or 0)
     decoded = int(last.get("generated") or generated)          # the engine's count gives the rate
-    return {"cache_n": cache_n, "prompt_n": prompt_n, "prompt_ms": round(prompt_ms, 1),
-            "prompt_per_token_ms": round(prompt_ms / prompt_n, 3) if prompt_n else None,
-            "prompt_per_second": round(prompt_n / (prompt_ms / 1000), 1) if prompt_n and prompt_ms > 0 else None,
-            "predicted_n": generated, "predicted_ms": round(decode_ms, 1),
-            "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded else None,
-            "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms > 0 else None,
-            **({"decode_windows": windows, "decode_window_tokens": window_tokens} if windows else {}),
-            # draft counts only when reported
-            **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
-               if last.get("drafts_offered") is not None else {})}
+    out: dict[str, object] = {
+        "cache_n": cache_n, "prompt_n": prompt_n, "prompt_ms": round(prompt_ms, 1),
+        "prompt_per_token_ms": round(prompt_ms / prompt_n, 3) if prompt_n else None,
+        "prompt_per_second": round(prompt_n / (prompt_ms / 1000), 1) if prompt_n and prompt_ms > 0 else None,
+        "predicted_n": generated, "predicted_ms": round(decode_ms, 1),
+        "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded else None,
+        "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms > 0 else None,
+        **({"decode_windows": windows, "decode_window_tokens": window_tokens} if windows else {}),
+        # draft counts only when reported
+        **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
+           if last.get("drafts_offered") is not None else {}),
+    }
+    if queue_ms is not None:
+        out["queue_ms"] = round(queue_ms, 1)
+    if content_missing is not None or ttft_ms is not None:
+        out["ttft_ms"] = round(ttft_ms, 1) if ttft_ms is not None else None
+    if content_missing is not None:
+        out["ttfc_ms"] = None if content_missing else (round(ttfc_ms, 1) if ttfc_ms is not None else None)
+        out["content_missing"] = bool(content_missing)
+    elif ttfc_ms is not None:
+        out["ttfc_ms"] = round(ttfc_ms, 1)
+    if reasoning_n is not None:
+        out["reasoning_n"] = int(reasoning_n)
+    if reasoning_ms is not None:
+        out["reasoning_ms"] = round(reasoning_ms, 1)
+    if content_n is not None:
+        out["content_n"] = int(content_n)
+        out["content_ms"] = round(content_ms, 1) if content_ms is not None else None
+    if gap_p50_ms is not None:
+        out["gap_p50_ms"] = round(gap_p50_ms, 1)
+    if gap_max_ms is not None:
+        out["gap_max_ms"] = round(gap_max_ms, 1)
+    return out
 
 
 def _refuse_images(why: str):

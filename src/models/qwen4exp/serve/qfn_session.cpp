@@ -3,6 +3,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/prefill_auto_cap.hpp"
 #include "qfn_session.hpp"
 #include <utility>
 
@@ -550,6 +551,10 @@ Result QfnSession::set_history(const int32_t* tokens, int64_t n) {
 // (prefill_between_min_rows): its stall is about a split read's longest anyway (measured: 1.3 s against ~1.8 s for 16K).
 int QfnSession::prefill_window_rows() const {
     return e_.o.batch > 1 && e_.stages.empty() && !e_.turns && !e_.peer.valid() ? kBetweenRows : 0;
+}
+
+int QfnSession::prefill_alone_rows() const {
+    return alone_grid_rows(prefill_window_rows(), e_.draft_cells() && !e_.batch_spec, e_.read_cap(), kBetweenRows);
 }
 
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are
