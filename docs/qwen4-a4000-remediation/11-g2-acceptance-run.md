@@ -31,7 +31,7 @@ Konfiguration der Testinstanz (`C_solo_96ki`): `max-context=131072`, `max-runnin
 
 ---
 
-## 2. Umgebungsbefund: keine AVX-512 in der Gast-CPU
+## 2. Umgebungsbefund: AVX-512 vorhanden, VNNI/VBMI nicht — Base-Rung aktiv
 
 Der Engine-Start meldet auf `pythia`:
 
@@ -39,12 +39,25 @@ Der Engine-Start meldet auf `pythia`:
 [server] warning: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token for the i-quant gate/up rows)
 ```
 
-Der Gast sieht **keine** AVX-512-Flags (die Proxmox-CPU-Maske verbirgt sie). Damit ist der
-neue Skylake-SP-`avx512base`-Rung (WP-2) auf dieser Zielhardware **nicht aktiv**; die
-AVX-2-Pfade tragen den Lauf. Konsequenz, ehrlich: die **Korrektheit** der Base-Rung ist
-über den Paritätstest und `check_isa_isolation.py` belegt (G.1, 0 Verstöße), die
-**Ausführung auf echter Skylake-SP-Hardware steht weiterhin aus** und ist hier nicht
-messbar. Das ist ein Infrastruktur-, kein Code-Befund.
+**Diese Meldung ist irreführend.** Der Code (`src/models/qwen4exp/load/qfn_run.cpp`) prüft
+`cpu_avx512_ok()`, und diese Funktion verlangt neben F/BW/VL auch **VNNI und VBMI**
+(`expert_layout.cpp`). Die Gast-CPU (Xeon Gold 6130) hat sehr wohl AVX-512 —
+`/proc/cpuinfo` zeigt `avx512f`, `avx512dq`, `avx512cd`, `avx512bw`, `avx512vl` —, aber
+**kein VNNI/VBMI** (Hardware-Eigenschaft der Skylake-SP-Generation, keine VM-Maske).
+
+Entscheidend ist der zweite Zweig: `cpu_avx512_base_ok()` verlangt F/BW/VL/DQ/BMI2 **ohne**
+VNNI/VBMI und ist auf dieser CPU **wahr**. `native_expert.cpp` dispatcht
+`avx512_base = !avx512 && cpu_avx512_base_ok()` und ruft dann
+`quantize_q8_K_avx512_base` statt `quantize_q8_K_avx2` auf.
+
+**Damit lief die Skylake-SP-`avx512base`-Rung (WP-2) in diesem gesamten G.2-Lauf** — alle
+L5-, Q1–Q8-, C1- und C2-Messungen gingen über den Base-Rung-Pfad für die
+i-quant-Expert-Zeilen. Die VNNI/VBMI-Variante (`cpu_avx512_ok()`) bleibt erwartungsgemäß
+inaktiv. Die Korrektheit der Base-Rung ist zusätzlich über den Paritätstest und
+`check_isa_isolation.py` belegt (G.1, 0 Verstöße).
+
+Der irreführende Warntext ist ein separater Doku-/Log-Bug und wird in einem eigenen Commit
+präzisiert (Meldung unterscheidet künftig „kein AVX-512" von „kein AVX-512 VNNI/VBMI").
 
 ---
 
@@ -202,8 +215,9 @@ Ergebnisse werden zeilenweise in `g2-results.jsonl` neben dem Skript abgelegt.
 
 ## 6. Offene Punkte aus G.2
 
-1. **Skylake-SP-Ausführung:** Die Gast-CPU zeigt kein AVX-512 → Base-Rung nicht aktiv;
-   Ausführung auf echter Skylake-SP-Hardware offen (Korrektheit separat belegt).
+1. **Base-Rung-Ausführung:** auf dieser CPU aktiv bestätigt (skylake-SP-Base-Pfad ohne
+   VNNI/VBMI). Offen bleibt nur ein Lauf auf einer VNNI-fähigen CPU (Ice Lake+), um die
+   VNNI/VBMI-Variante zu prüfen — sie ist auf der A4000-Zielplattform nicht erreichbar.
 2. **C1-Ziel ≤ 5 s** verfehlt (11,3 s) — Chunk-Größe/Interleaving bei 131k-Kontext prüfen.
 3. **C2-Kriterium** (±32 MiB) sollte auf „kein Zuwachs gegenüber Ruhewert" präzisiert werden.
 4. **ABBA:** strikt interleavter A-B-B-A-Lauf für belastbare Throughput-Aussage nachholen,
