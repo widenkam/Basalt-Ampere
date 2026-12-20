@@ -189,13 +189,15 @@ L5 mit 93.178 Tokens, `max_tokens=512`; GPU-Spitzenspeicher sekündlich mitgesam
 
 | Lauf | Config | `prompt_ms` | Median | `R_pp` | GPU-Peak |
 |---|---|---|---|---|---|
-| A1 | `prefill=auto` (16.384-Deckel) | 23.459,6 / 24.366,8 / 24.673,4 | 24.366,8 | **3.824 tok/s** | 15.391 MiB |
-| B1 | `prefill=65536` (kein Deckel) | 23.710,8 / 24.667,2 / 24.887,7 | 24.667,2 | **3.777 tok/s** | 15.387 MiB |
-| A2 | `prefill=auto` (Wiederholung) | 23.655,8 / 24.613,2 / 24.794,9 | 24.613,2 | **3.786 tok/s** | 15.391 MiB |
+| Vorlauf | `prefill=auto` | 23.459,6 / 24.366,8 / 24.673,4 | 24.366,8 | 3.824 tok/s | 15.391 MiB |
+| A1 | `prefill=auto` (16.384-Deckel) | 23.710,8 / 24.667,2 / 24.887,7 | 24.667,2 | **3.777 tok/s** | 15.391 MiB |
+| B1 | `prefill=65536` (kein Deckel) | 23.655,8 / 24.613,2 / 24.794,9 | 24.613,2 | **3.786 tok/s** | 15.387 MiB |
+| A2 | `prefill=auto` (Wiederholung) | 23.810,9 / 24.747,7 / 24.893,6 | 24.747,7 | **3.765 tok/s** | 15.391 MiB |
 
-**Befund:** Der residenz-bewusste Deckel ist bei diesem Workload **neutral** —
-Durchsatzunterschied A1↔B1 +1,2 % (A2↔B1 +0,2 %), also im Rauschen; der
-VRAM-Spitzenspeicher unterscheidet sich um 4 MiB. Damit kostet der
+**Befund:** Der residenz-bewusste Deckel ist bei diesem Workload **neutral**. Die drei
+`auto`-Läufe streuen selbst zwischen 24.367 und 24.748 ms (1,6 %); der Deckel-freie
+Lauf liegt mit 24.613 ms mitten in dieser Streuung (−0,2 % gegenüber dem `auto`-Mittel),
+und der VRAM-Spitzenspeicher unterscheidet sich um 4 MiB. Damit kostet der
 Sicherheitsdeckel aus WP-4 **nichts**, verschiebt aber auf dieser Maschine auch
 keine Speicherspitze. Sein Nutzen liegt im Grenzfall (hohe Residenz/kleiner
 `vram-reserve-mib`), den dieser Lauf mit `vram-reserve-mib=700` nicht erzeugt.
