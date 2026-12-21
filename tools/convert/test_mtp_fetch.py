@@ -85,8 +85,9 @@ class FetchCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.out = Path(self.tmp.name)
-        self.patches = [mock.patch.object(M, "SHA256", HASHES), mock.patch.object(M.time, "sleep", lambda s: None),
-                        mock.patch.object(M, "REPO", M.PINNED)]
+        self.patches = [mock.patch.object(M, "SHA256", {M.REPO_ID: HASHES}),
+                        mock.patch.object(M.time, "sleep", lambda s: None),
+                        mock.patch.object(M, "REVISION", M.PINS[M.REPO_ID])]
         for p in self.patches:
             p.start()
 
@@ -164,7 +165,7 @@ class Ranges(FetchCase):
         self.assertEqual(sorted(stamps), ["mtp.a", "mtp.b"])
         with mock.patch.object(M, "sha256_of", side_effect=AssertionError("hashed an unchanged file")):
             self.assertEqual(M.verify(str(self.out)), [])
-        with mock.patch.object(M, "REPO", "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/resolve/main/"):
+        with mock.patch.object(M, "REVISION", "main"):
             (self.out / "tensors" / "mtp.a.bin").write_bytes(b"x")
             self.assertEqual(M.verify(str(self.out)), [])          # --revision: other hashes
         self.assertEqual(M.verify(str(self.out)), ["mtp.a"])
@@ -186,12 +187,74 @@ class Ranges(FetchCase):
 
 
 class Pinned(unittest.TestCase):
-    def test_every_tensor_has_a_hash(self):
-        self.assertEqual(len(M.SHA256), 31)
-        for name, h in M.SHA256.items():
-            self.assertTrue(name.startswith("mtp."))
-            self.assertRegex(h, "^[0-9a-f]{64}$")
-        self.assertIn(M.PINNED_REVISION, M.PINNED)
+    def test_every_pinned_checkpoint_has_its_31_hashes(self):
+        self.assertEqual(sorted(M.SHA256), sorted(M.PINS))
+        for repo in M.PINS:
+            table = M.SHA256[repo]
+            self.assertEqual(len(table), 31, repo)
+            for name, h in table.items():
+                self.assertTrue(name.startswith("mtp."), name)
+                self.assertRegex(h, "^[0-9a-f]{64}$")
+        self.assertEqual(M.PINS[M.DEFAULT_REPO_ID], M.PINNED_REVISION)
+
+
+class PinsCase(unittest.TestCase):
+    def test_every_supported_checkpoint_is_pinned(self):
+        self.assertIn("Qwen/Qwen3.8-Flash-Next", M.PINS)
+        self.assertIn("Qwen/Qwen4-35B-A3B", M.PINS)
+        for repo, rev in M.PINS.items():
+            self.assertRegex(rev, r"^[0-9a-f]{40}$", repo)
+
+    def test_configure_repo_selects_the_pin(self):
+        try:
+            repo = M.configure_repo("Qwen/Qwen4-35B-A3B")
+            self.assertEqual(M.REVISION, M.PINS["Qwen/Qwen4-35B-A3B"])
+            self.assertIn("/Qwen/Qwen4-35B-A3B/resolve/", repo)
+            self.assertTrue(M.pinned())
+            M.configure_repo("Qwen/Qwen4-35B-A3B", "main")          # an explicit revision is not hash-checked
+            self.assertFalse(M.pinned())
+        finally:
+            M.configure_repo(M.DEFAULT_REPO_ID)
+
+
+class CheckUpstreamCase(unittest.TestCase):
+    class _Resp:
+        def __init__(self, data):
+            self._d = data
+
+        def read(self):
+            return self._d
+
+        def close(self):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def _run(self, pinned_files, main_files):
+        def urlopen(req, timeout=None):
+            url = getattr(req, "full_url", str(req))
+            body = pinned_files if M.PINS[M.DEFAULT_REPO_ID] in url else main_files
+            return self._Resp(json.dumps(body).encode())
+        with mock.patch.object(M.urllib.request, "urlopen", urlopen), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            return M.check_upstream(), out.getvalue()
+
+    def test_an_unchanged_checkpoint_exits_zero(self):
+        files = [{"type": "file", "path": "model-1.safetensors", "lfs": {"oid": "aa"}}]
+        code, out = self._run(files, files)
+        self.assertEqual(code, 0, out)
+        self.assertIn("still reproduces the current files", out)
+
+    def test_a_moved_checkpoint_exits_one_and_names_the_file(self):
+        old = [{"type": "file", "path": "model-1.safetensors", "lfs": {"oid": "aa"}}]
+        new = [{"type": "file", "path": "model-1.safetensors", "lfs": {"oid": "bb"}}]
+        code, out = self._run(old, new)
+        self.assertEqual(code, 1, out)
+        self.assertIn("model-1.safetensors", out)
 
 
 if __name__ == "__main__":

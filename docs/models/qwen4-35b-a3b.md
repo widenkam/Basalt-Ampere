@@ -104,6 +104,21 @@ head and is slower, as does a pack whose head is int8 rows (`head_i8`, the publi
 (`--kv-resident` above 0), a window shorter than the configured context can keep the draft KV in a GPU ring backed by
 pinned host RAM. If Basalt cannot pin the host copy, it keeps the draft KV in VRAM.
 
+The MTP head is the checkpoint's own, not a conversion of ours: `tools/convert/mtp_fetch.py` reads its 31 `mtp.*`
+tensors out of the model repository with HTTP range requests, so the multi-tens-of-GB BF16 checkpoint is never
+downloaded whole. Each supported checkpoint is pinned to one revision there, because the SHA256 table `verify` checks
+every tensor against only means something for one revision, and because the same pack has to come out of the same
+tensors twice:
+
+| Repository | Pinned revision | Date |
+|---|---|---|
+| `Qwen/Qwen3.8-Flash-Next` (the default, `Qwen/Qwen3.8-Flash-Next` packs) | `de4b8e4d43b917e7706784d8bb445c9af86a3540` | 2026-08-27 |
+| `Qwen/Qwen4-35B-A3B` | `c93e56b88723044caa5fb44d752795e41f7a0cc8` | 2026-12-08 |
+
+`--repo` picks either one, `--revision main` reads the current files instead (its tensors are not hash-checked), and
+`python tools/convert/mtp_fetch.py check-upstream` reports whether the pinned revision still matches the repository's
+`main` — exit 1 with the changed files when it moved — so re-pinning stays a decision rather than a surprise.
+
 The working draft KV can grow elastically when the session supports elastic KV and there are no per-slot draft stores.
 With per-slot stores the working KV is backed at startup, even when the stores and the target KV start smaller. When
 the full int8 draft KV is backed, budget about 1.2 kB per configured cell (about 1.16 GiB at 1,048,576 cells). The

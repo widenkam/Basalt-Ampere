@@ -6,6 +6,11 @@ list each tensor's byte range, so HTTP range requests read only the headers and 
     python tools/convert/mtp_fetch.py inventory --out DIR          # headers only
     python tools/convert/mtp_fetch.py fetch --out DIR [--only SUBSTR]  # the tensors, resumable
     python tools/convert/mtp_fetch.py verify --out DIR             # against SHA256 (exit 3: bad ones)
+    python tools/convert/mtp_fetch.py check-upstream               # pinned revision against the repo's main
+
+Every supported checkpoint has a pinned revision in `PINS` (Qwen3.8-Flash-Next and Qwen4-35B-A3B); `--repo`
+selects it and `--revision` reads another one. `check-upstream` compares the pinned revision's files with the
+repository's current `main` and exits 1 when the checkpoint moved, so an update is a decision, not a surprise.
 
 `fetch` writes one raw file per tensor plus `mtp-manifest.json` (dtype, shape, source shard, byte range, sha256).
 
@@ -23,20 +28,26 @@ import time
 import urllib.error
 import urllib.request
 
-# fixed checkpoint commit so every install reads the same tensors; --revision overrides it, and resolve_repo falls
-# back to the current files with a message when the commit is gone
+# Every supported checkpoint is pinned to one revision: that fixes the tensors an install reads and gives the
+# SHA256 table a target. --revision reads another revision (its tensors are not hash-checked), and resolve_repo
+# falls back to the current files with a message when the pinned commit is gone.
 DEFAULT_REPO_ID = "Qwen/Qwen3.8-Flash-Next"
-PINNED_REVISION = "de4b8e4d43b917e7706784d8bb445c9af86a3540"
+PINS = {
+    "Qwen/Qwen3.8-Flash-Next": "de4b8e4d43b917e7706784d8bb445c9af86a3540",   # 2026-08-27
+    "Qwen/Qwen4-35B-A3B": "c93e56b88723044caa5fb44d752795e41f7a0cc8",        # 2026-12-08
+}
+REPO_ID = DEFAULT_REPO_ID
+PINNED_REVISION = PINS[DEFAULT_REPO_ID]
 REVISION = PINNED_REVISION
 # HF_ENDPOINT may name a mirror; the SHA256 checks still apply
 HF_ENDPOINT = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/") or "https://huggingface.co"
-REPO = "%s/%s/resolve/%s/" % (HF_ENDPOINT, DEFAULT_REPO_ID, REVISION)
-PINNED = "%s/%s/resolve/%s/" % (HF_ENDPOINT, DEFAULT_REPO_ID, PINNED_REVISION)   # the revision SHA256 covers
+REPO = "%s/%s/resolve/%s/" % (HF_ENDPOINT, REPO_ID, REVISION)
 DTYPE_BYTES = {"BF16": 2, "F16": 2, "F32": 4, "F8_E4M3": 1, "I64": 8, "I32": 4}
 BAD = 3                                             # `verify`'s exit code: a tensor is missing or corrupt
 
-# sha256 of every MTP tensor at PINNED_REVISION: catches a mirror that ignored Range and corrupted installs
-SHA256 = {
+# sha256 of every MTP tensor at its repository's pinned revision: catches a mirror that ignored Range and
+# corrupted installs. One table per checkpoint; `verify` uses the table of the repository it reads.
+FLASH_NEXT_SHA256 = {
     "mtp.fc_embedding.weight":
         "241d6e87ded317a61b1aeb3ca4e28c53f1caba09ad5be66092e91fe5e3e14751",
     "mtp.fc_hidden.weight":
@@ -101,6 +112,80 @@ SHA256 = {
         "b933b44559879449b1baf2af8385c5c237347307e3fd452394870cb53e6eab6d",
 }
 
+# sha256 of every MTP tensor of Qwen4-35B-A3B at its pinned revision (2026-12-08, the checkpoint whose
+# MTP weights replaced the 2026-12-07 set). Same rule as the Flash-Next table: a mirror that ignored Range or
+# a corrupted install cannot pass it.
+QWEN4_A3B_SHA256 = {
+    "mtp.fc_embedding.weight":
+        "568a654732d80f4de43c0b8bc6de7e09172f204edf6be9b818f9e073914db036",
+    "mtp.fc_hidden.weight":
+        "d9f589995e5eba5bd834334a6c41546e6582fe8f71a942528ddcda5f1d7e240e",
+    "mtp.hyper_connection_mixer.hc_norm.weight":
+        "7fe76e763722551197a07994ae8552c912034550d07b01b9b8edbc259bb797cc",
+    "mtp.hyper_connection_mixer.input_mix_weight_down.weight":
+        "898077b1da50ec6ce16d54395767b3768beaa807c55d206b02883c242aca9612",
+    "mtp.hyper_connection_mixer.input_mix_weight_up.weight":
+        "9ba21fb29d27f4aacc5dc3f442968f4c6672d7088a9d606319ff9568ffc230b2",
+    "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight":
+        "a0f3d461ed630bec495e6c6c899c3cd78ace97d3a6d1264a2abd8fcf2b4890d7",
+    "mtp.layers.0.attn_hyper_connection.hc_norm.weight":
+        "336fba48c08dda383938bb3a878a288bd5d0f8b138b8273a8c223ef168d2a3ab",
+    "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight":
+        "0fdb944192c862a9ab56e62ebddb6ad12da795322b6e27b68ff2b98bc47f9c43",
+    "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight":
+        "9b9f446f00d2c16dfe80e4919f8b2d4c8968c3ef6eebdbfe0c7a539ce9c98fe2",
+    "mtp.layers.0.mlp.experts.down_proj":
+        "e58f7a94610a185b546bb14b39f7a49b581ee741c79b1431741497f68fecf5b2",
+    "mtp.layers.0.mlp.experts.gate_up_proj":
+        "8ccb949cc60ecac36b928e4ea4efd20d6fe5fd19e1ca2cfc01c14af2ef522ae7",
+    "mtp.layers.0.mlp.gate.weight":
+        "c9365d750b39777d11926b113d34ce68d758189814a0a9537df9cd62158b12cd",
+    "mtp.layers.0.mlp.shared_expert.down_proj.weight":
+        "41e071e14f7464d1c4a19948722f8cd31456ef41c3f1f5457bcead5b8fac5e1e",
+    "mtp.layers.0.mlp.shared_expert.gate_proj.weight":
+        "43b5d46de6d04c37b94e62b8a327cf7cdeea69ed7104837ece24c55e04e7621a",
+    "mtp.layers.0.mlp.shared_expert.up_proj.weight":
+        "ca785076d6ba11d0f4f1e2df0058dad53349a99d8f5bcca2c4dfbda9987512e2",
+    "mtp.layers.0.mlp.shared_expert_gate.weight":
+        "bc5a6ad5344a6e14be3446949ee8d7e2dc02faedb819f5c013660d0fd0a80f73",
+    "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight":
+        "83312096d21b8755327833969d150310de9a85c22c49a338d1253c2a80debd6a",
+    "mtp.layers.0.mlp_hyper_connection.hc_norm.weight":
+        "4752d33e05fa5f8a183510636851fff1b06af81de4a235e24f3434bd6edbfd53",
+    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight":
+        "6780d4fc86fb626d1a17ee0f05a6a7af65bad397c7600e5a858acf22dcaa44ee",
+    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight":
+        "a013bc35e1cb5f465073b7c66e579a808b612186d6e0152a6653225180dbb076",
+    "mtp.layers.0.self_attn.indexer.index_qk_proj.weight":
+        "f097baf304d8b70eaa45770a04665a719dfef8047cab88bf843360f2ecb6c867",
+    "mtp.layers.0.self_attn.indexer.k_layernorm.weight":
+        "588c363f1acef0bd14e377b5d6b8867b3d499532b3977de3ddd05b2693067e51",
+    "mtp.layers.0.self_attn.indexer.q_layernorm.weight":
+        "d487a011f3ade242d923f35826f8b71b82b59181cfdee7149f6398b1964c5b86",
+    "mtp.layers.0.self_attn.k_norm.weight":
+        "789aff916950077da61a3dc0f25cb61473026870a4f8d8537aeb813b07b2bd9b",
+    "mtp.layers.0.self_attn.k_proj.weight":
+        "1793e0a7fe34afeee576e3368cdf575ebdaf2c8dae6e39a1625d9183ce1daa35",
+    "mtp.layers.0.self_attn.o_proj.weight":
+        "5a875408308e90a3321c7be1cbb63bf05d3ca2df6f36de2cd67233e1dfa27de6",
+    "mtp.layers.0.self_attn.q_norm.weight":
+        "b635fe5bfdd3d16d0000888aaece244c85c022591632c75b1dd1f6b04dfe5499",
+    "mtp.layers.0.self_attn.q_proj.weight":
+        "a889bfdf0209aecc1822ddbe85c4f1279f188cd2c67937ac2c48f90e9fb6b473",
+    "mtp.layers.0.self_attn.v_proj.weight":
+        "e080919f317ad8bc419035854effdb687d758ec95253600d4f8346db5f1c24d1",
+    "mtp.pre_fc_norm_embedding.weight":
+        "3ec9e57faf8f7a2a61e0f0e3a02f10ef7586d09f1b7e68a1c4a36e92825a36c5",
+    "mtp.pre_fc_norm_hidden.weight":
+        "8c5018a0100ac3be3ed17fdc85597df9532d1e363aec845171fcd8bc8127f3e7",
+}
+
+# One table per checkpoint; `fetch` and `verify` use the table of the repository they read.
+SHA256 = {
+    "Qwen/Qwen3.8-Flash-Next": FLASH_NEXT_SHA256,
+    "Qwen/Qwen4-35B-A3B": QWEN4_A3B_SHA256,
+}
+
 
 def get(url, start=None, end=None, retries=4):
     for attempt in range(retries):
@@ -134,7 +219,7 @@ def check_range(status, content_range, start, end):
 
 def pinned():
     """The tensors' hashes are the pinned revision's: they apply when this run reads that revision."""
-    return REPO == PINNED
+    return PINS.get(REPO_ID) == REVISION
 
 
 def sha256_of(path):
@@ -238,7 +323,7 @@ def fetch(out, only):
         if only and only not in r["name"]:
             continue
         path = os.path.join(tdir, r["name"] + ".bin")
-        want = SHA256.get(r["name"]) if pinned() else None
+        want = SHA256.get(REPO_ID, {}).get(r["name"]) if pinned() else None
         if os.path.exists(path) and not same and (
                 want is None or os.path.getsize(path) != r["bytes"] or sha256_of(path) != want):
             os.remove(path)
@@ -274,7 +359,8 @@ def verify(out):
     """Names of fetched tensors that are missing or wrong against SHA256 ([] if right or nothing to check).
     Verdicts are cached in tensors/verified.json by size and mtime."""
     tdir = os.path.join(out, "tensors")
-    if not pinned() or not os.path.isdir(tdir):
+    table = SHA256.get(REPO_ID, {})
+    if not pinned() or not os.path.isdir(tdir) or not table:
         return []
     stamp_path = os.path.join(tdir, "verified.json")
     try:
@@ -283,7 +369,7 @@ def verify(out):
     except (OSError, ValueError):
         stamps = {}
     bad, good = [], {}
-    for name, want in sorted(SHA256.items()):
+    for name, want in sorted(table.items()):
         path = os.path.join(tdir, name + ".bin")
         if not os.path.exists(path):
             bad.append(name)
@@ -302,10 +388,43 @@ def verify(out):
     return bad
 
 
+def check_upstream():
+    """Compare the pinned revision's files with the repository's current main. Exit 0 when nothing moved."""
+    pin = PINS.get(REPO_ID)
+    if not pin:
+        print("%s has no pinned revision: nothing to compare against" % REPO_ID, file=sys.stderr)
+        return 2
+
+    def tree(rev):
+        url = "%s/api/models/%s/tree/%s?recursive=true" % (HF_ENDPOINT, REPO_ID, rev)
+        req = urllib.request.Request(url, headers={"User-Agent": "mtp-fetch"})
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return {e["path"]: (e.get("lfs") or {}).get("oid", "")
+                    for e in json.load(r) if e.get("type") == "file"}
+
+    try:
+        old, new = tree(pin), tree("main")              # the lfs oid is the file's sha256: content, not a commit
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        print("cannot read the file list of %s: %s" % (REPO_ID, e), file=sys.stderr)
+        return 2
+    changed = sorted(k for k in new if k in old and old[k] != new[k])
+    added = sorted(k for k in new if k not in old)
+    gone = sorted(k for k in old if k not in new)
+    print("%s: pinned %s against main" % (REPO_ID, pin))
+    print("  changed %d, added %d, removed %d" % (len(changed), len(added), len(gone)))
+    for name in (changed + added + gone)[:20]:
+        print("    %s" % name)
+    if changed or added or gone:
+        print("the checkpoint moved: re-pin PINS and refresh its SHA256 table before packaging", file=sys.stderr)
+        return 1
+    print("the pinned revision still reproduces the current files")
+    return 0
+
+
 def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["inventory", "fetch", "verify"])
-    ap.add_argument("--out", required=True)
+    ap.add_argument("cmd", choices=["inventory", "fetch", "verify", "check-upstream"])
+    ap.add_argument("--out", help="directory for inventory/fetch/verify")
     ap.add_argument("--only")
     ap.add_argument("--repo", default=DEFAULT_REPO_ID,
                     help="Hugging Face repository id (default: %s; e.g. Qwen/Qwen4-35B-A3B)" % DEFAULT_REPO_ID)
@@ -315,14 +434,10 @@ def build_parser():
 
 
 def configure_repo(repo_id=DEFAULT_REPO_ID, revision=None):
-    global REVISION, REPO
+    global REVISION, REPO, REPO_ID
     repo_id = (repo_id or DEFAULT_REPO_ID).strip().strip("/")
-    if revision:
-        REVISION = revision
-    elif repo_id != DEFAULT_REPO_ID:
-        REVISION = "main"
-    else:
-        REVISION = PINNED_REVISION
+    REPO_ID = repo_id
+    REVISION = revision or PINS.get(repo_id, "main")
     REPO = "%s/%s/resolve/%s/" % (HF_ENDPOINT, repo_id, REVISION)
     return REPO
 
@@ -330,6 +445,11 @@ def configure_repo(repo_id=DEFAULT_REPO_ID, revision=None):
 def main():
     a = build_parser().parse_args()
     configure_repo(a.repo, a.revision)
+    if a.cmd == "check-upstream":                   # network, no directory
+        sys.exit(check_upstream())
+    if not a.out:
+        print("--out is needed for %s" % a.cmd, file=sys.stderr)
+        sys.exit(2)
     if a.cmd == "verify":                           # offline
         bad = verify(a.out)
         for name in bad:

@@ -82,13 +82,16 @@ class TestQwen4A3bConvert(unittest.TestCase):
             with self.assertRaises(ConvertError):
                 draft_vocab_bytes(p_bin, n_vocab=1000)
 
-    def test_mtp_fetch_configure_repo_supports_qwen4_and_keeps_pinned_default(self):
+    def test_mtp_fetch_configure_repo_pins_both_checkpoints(self):
         try:
             url_q4 = mtp_fetch.configure_repo("Qwen/Qwen4-35B-A3B", None)
-            self.assertIn("/Qwen/Qwen4-35B-A3B/resolve/main/", url_q4)
-            self.assertFalse(mtp_fetch.pinned())
+            self.assertIn("/Qwen/Qwen4-35B-A3B/resolve/%s/" % mtp_fetch.PINS["Qwen/Qwen4-35B-A3B"], url_q4)
+            self.assertTrue(mtp_fetch.pinned())
+            url_main = mtp_fetch.configure_repo("Qwen/Qwen4-35B-A3B", "main")
+            self.assertIn("/Qwen/Qwen4-35B-A3B/resolve/main/", url_main)
+            self.assertFalse(mtp_fetch.pinned())      # an explicit revision is not hash-checked
             url_def = mtp_fetch.configure_repo(mtp_fetch.DEFAULT_REPO_ID, None)
-            self.assertEqual(url_def, mtp_fetch.PINNED)
+            self.assertIn("/resolve/%s/" % mtp_fetch.PINNED_REVISION, url_def)
             self.assertTrue(mtp_fetch.pinned())
         finally:
             mtp_fetch.configure_repo(mtp_fetch.DEFAULT_REPO_ID, None)
