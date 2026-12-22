@@ -48,6 +48,28 @@ bool cpu_avx512_ok() {
     return ok;
 }
 
+// The AVX-512 base rung: F, BW, VL and BMI2 with the OS saving the AVX-512 state, but without VNNI and
+// VBMI. cpu_avx512_ok() asks for those two as well, so a Skylake-SP class CPU is "no AVX-512" to it while
+// it does run the AVX-512 rung the engine selects (see qfn's start-up warning).
+bool cpu_avx512_base_ok() {
+    static const bool ok = [] {
+        if (cpu_isa_cap() < 3) return false;
+        unsigned r[4] = {0, 0, 0, 0};
+        auto cpuid = [&](unsigned leaf, unsigned sub) { platform::cpuid(leaf, sub, r); };
+        cpuid(0, 0);
+        if (r[0] < 7) return false;
+        cpuid(1, 0);
+        if (!((r[2] >> 27) & 1u)) return false;             // OSXSAVE
+        const unsigned long long xcr0 = platform::xgetbv0();
+        if ((xcr0 & 0xE6) != 0xE6) return false;          // the OS saves the AVX-512 state
+        cpuid(7, 0);
+        const unsigned ebx = r[1];
+        // F, BW, VL, and BMI2 (the i-quant rows' sign masks): the full check minus VNNI and VBMI
+        return ((ebx >> 16) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) && ((ebx >> 8) & 1u);
+    }();
+    return ok;
+}
+
 bool cpu_avx2_ok() {
     static const bool ok = [] {
         if (cpu_isa_cap() < 2) return false;
@@ -98,7 +120,7 @@ bool cpu_avxvnni_int8_ok() {
 
 bool cpu_avx1_ok() {
     // AVX (Sandy Bridge, 2011): AVX + OSXSAVE with the OS saving the YMM state; FMA, F16C and AVX2 not needed.
-    // From the upstream fork (rwkeyes).
+    // From rwkeyes' Strata fork.
     static const bool ok = [] {
         if (cpu_isa_cap() < 1) return false;
         unsigned r[4] = {0, 0, 0, 0};
