@@ -70,6 +70,10 @@ struct ExpertLayout {
 /// Whether this CPU (and its OS) runs the AVX-512 kernels (F, BW, VL, VNNI, VBMI, and BMI2).  Probed in a
 /// file compiled without AVX-512, so asking is safe everywhere.
 bool cpu_avx512_ok();
+/// Whether this CPU (and its OS) runs the AVX-512 base rung: F, VL, BW and BMI2, but not necessarily
+/// AVX-512 VNNI / VBMI. A Skylake-SP class CPU is false for cpu_avx512_ok() and true here; the qfn
+/// start-up warning names that rung instead of reporting that the box has no AVX-512 at all.
+bool cpu_avx512_base_ok();
 /// Whether this CPU (and its OS) runs the AVX2 kernels (AVX, AVX2, FMA, F16C): the floor of every expert kernel
 /// (q2_avx2.cpp, iq_avx2.cpp, and the ggml dot products).
 bool cpu_avx2_ok();

@@ -3012,6 +3012,10 @@ if(BUILD_TESTING)
     target_link_libraries(pool_affinity_test PRIVATE kernels_cpu)
     basalt_cpu_test(NAME pool_affinity_test COMMAND pool_affinity_test)
   endif()
+  # the AVX-512 capability predicates must stay consistent: the start-up warning picks its wording from the pair
+  add_executable(avx512_caps_test tests/kernels/cpu/avx512_caps_test.cpp)
+  target_link_libraries(avx512_caps_test PRIVATE kernels_cpu)
+  basalt_cpu_test(NAME avx512_caps_test COMMAND avx512_caps_test)
   # one expert applied to several tokens, bitwise vs the single-token kernel (synthetic, CPU only).
   # the device dequantizers vs the artifact's CPU dequantizers on the real shards (not a ctest: needs
   # the full model; run it by hand)
